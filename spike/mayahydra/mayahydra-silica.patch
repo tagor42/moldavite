@@ -588,6 +588,127 @@ index d08eeb1..e06a72f 100644
      MString experimental("mayaHydra is experimental.");
      MGlobal::displayWarning(experimental);
  
+diff --git a/lib/mayaHydra/mayaPlugin/renderGlobals.cpp b/lib/mayaHydra/mayaPlugin/renderGlobals.cpp
+index 1ea73cb..ee1265b 100644
+--- a/lib/mayaHydra/mayaPlugin/renderGlobals.cpp
++++ b/lib/mayaHydra/mayaPlugin/renderGlobals.cpp
+@@ -12,7 +12,7 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+-//
++// Modified by Silica, 2026: option-box labels are the settings' readable names (keys in the tooltip), no map buttons, wider label column.
+ 
+ #include "renderGlobals.h"
+ 
+@@ -76,7 +76,8 @@ global proc mtohRenderOverride_AddAttribute(string $renderer, string $descriptio
+     string $command = "mtohRenderOverride_ApplySetting " + $renderer + " " + $attr;
+     if (!$fromAE) {
+         $command = $command + " defaultRenderGlobals";
+-        attrControlGrp -label $label -attribute ("defaultRenderGlobals." + $attr) -changeCommand $command -annotation $description;
++        // Silica: render settings take no textures, so no map (checker) buttons.
++        attrControlGrp -label $label -attribute ("defaultRenderGlobals." + $attr) -changeCommand $command -annotation $description -hideMapButton true;
+     } else {
+         editorTemplate -label $label -adc $attr $command -annotation $description;
+     }
+@@ -115,7 +116,18 @@ global proc {{override}}OptionBox() {
+     //
+     mayaHydra -createRenderGlobals -r "{{hydraplugin}}" -userDefaults;
+ 
++    // Silica: a label column that fits the settings' readable names (the default clipped them).
++    if (!`uiTemplate -exists mayaHydraOptionsTemplate`) {
++        uiTemplate mayaHydraOptionsTemplate;
++        string $groups[] = {"attrFieldSliderGrp", "attrFieldGrp", "floatFieldGrp", "intFieldGrp", "floatSliderGrp",
++                            "intSliderGrp", "checkBoxGrp", "textFieldGrp", "attrColorSliderGrp", "attrEnumOptionMenuGrp"};
++        for ($group in $groups) {
++            catch(`eval ($group + " -defineTemplate mayaHydraOptionsTemplate -columnWidth 1 220")`);
++        }
++    }
++
+     window -title "Maya to Hydra Settings" "{{override}}OptionsWindow";
++    setUITemplate -pushTemplate mayaHydraOptionsTemplate;
+     scrollLayout;
+ 
+     frameLayout -label "{{hydraDisplayName}}" -collapsable true;
+@@ -125,6 +137,7 @@ global proc {{override}}OptionBox() {
+     setParent ..;
+ 
+     setParent ..;
++    setUITemplate -popTemplate;
+ 
+     showWindow $windowName;
+ }
+@@ -722,6 +735,28 @@ void MtohRenderGlobals::BuildOptionsMenu(
+         return "\"" + str + "\"";
+     };
+ 
++    // Silica: attrControlGrp writes the annotation into a MEL command without escaping it, so a
++    // line break or a double quote there makes it fail ("Could not create control").
++    auto plain = [](std::string str) -> std::string {
++        for (auto& c : str) {
++            if (c == '"')
++                c = '\'';
++            else if (c == '\n' || c == '\r' || c == '\t')
++                c = ' ';
++        }
++        return str;
++    };
++    // Silica: the label is the setting's readable name ("Max Bounce") instead of its key
++    // ("cycles:integrator:max_bounce"), which did not fit the label column. A note in parentheses
++    // ("Viewport Denoiser (0=OIDN, 1=MetalFX)") and the key move to the tooltip.
++    auto label = [&](const std::string& name, const TfToken& key) -> std::string {
++        std::string readable = plain(name.substr(0, name.find(" (")));
++        return readable.empty() ? key.GetString() : readable;
++    };
++    auto tooltip = [&](const std::string& name, const TfToken& key) -> std::string {
++        return name.empty() ? key.GetString() : plain(name) + " [" + key.GetString() + "]";
++    };
++
+     std::stringstream ss;
+     ss << "global proc " << rendererDesc.overrideName << "Options(int $fromAE) {\n";
+     for (const auto& desc : rendererSettingDescriptors) {
+@@ -730,28 +765,31 @@ void MtohRenderGlobals::BuildOptionsMenu(
+         }
+ 
+         ss << "\tmtohRenderOverride_AddAttribute("
+-           << quote(rendererDesc.rendererName.GetString()) // Renderer name
+-           << ',' << quote(desc.name) << ','               // Description
++           << quote(rendererDesc.rendererName.GetString())    // Renderer name
++           << ',' << quote(tooltip(desc.name, desc.key)) << ',' // Description
+            << quote(_MangleName(desc.key, rendererDesc.rendererName).GetString())
+-           << ','                       // Attribute name
+-           << quote(desc.key.GetText()) // Label
++           << ','                                 // Attribute name
++           << quote(label(desc.name, desc.key)) // Label
+            << ", $fromAE);\n";
+     }
+     if (rendererDesc.rendererName == MtohTokens->HdStormRendererPlugin) {
+         ss << "\tmtohRenderOverride_AddAttribute(" << quote(rendererDesc.rendererName.GetString())
+-           << ',' << quote("Maximum shadow map size") << ',' // Description
++           << ','
++           << quote(tooltip("Maximum shadow map size", MtohTokens->mtohMaximumShadowMapResolution))
++           << ',' // Description
+            << quote(_MangleName(MtohTokens->mtohMaximumShadowMapResolution).GetString())
+-           << ','                                                         // Attribute name
+-           << quote(MtohTokens->mtohMaximumShadowMapResolution.GetText()) // Label
++           << ','                                // Attribute name
++           << quote("Maximum Shadow Map Size") // Label
+            << ", $fromAE);\n";
+     }
+ 
+     {
+         ss << "\tmtohRenderOverride_AddAttribute(" << quote(rendererDesc.rendererName.GetString())
+-           << ',' << quote("Refine level") << ',' // Description
++           << ',' << quote(tooltip("Refine level", MtohTokens->mayaHydraRefinementLevel))
++           << ',' // Description
+            << quote(_MangleName(MtohTokens->mayaHydraRefinementLevel).GetString())
+-           << ','                                                         // Attribute name
+-           << quote(MtohTokens->mayaHydraRefinementLevel.GetText()) // Label
++           << ','                     // Attribute name
++           << quote("Refine Level") // Label
+            << ", $fromAE);\n";
+     }
+ 
 diff --git a/lib/mayaHydra/mayaPlugin/renderOverride.cpp b/lib/mayaHydra/mayaPlugin/renderOverride.cpp
 index 11c788c..34da786 100644
 --- a/lib/mayaHydra/mayaPlugin/renderOverride.cpp

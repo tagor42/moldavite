@@ -277,6 +277,7 @@ MayaHydra'nın `MtohRenderOverride::_TimerCallback`'i delege yakınsayana kadar 
 1. **Yükleme koruması** (`plugin.cpp`, `mayaPlugin/CMakeLists.txt`): başka bir MayaUSD/USD'de ya da başka bir `mayaHydraLib` plugInfo kaydında eklenti, gerekçesini yazıp yüklemeyi reddediyor.
 2. **Sahne dizini render index'iyle birlikte yıkılıyor** (`mayaHydraSceneIndex.h/.cpp`, `renderOverride.cpp`: `Teardown()`, `_ClearMayaHydraSceneIndex`): MtoA'lı `IsRprimTypeSupported` çökmesi.
 3. **Çizim zamanlayıcısı** (`renderOverride.cpp`, `_TimerCallback`): Moldavite her Cycles görüntüsünde çizdirirken zamanlayıcı geri çekiliyor.
+4. **Maya to Hydra Settings penceresi** (`renderGlobals.cpp`, 5 Aralık 2026): etiketler ayarın anahtarı (`cycles:integrator:max_bounce`) yerine okunur adı ("Max Bounce"). Addaki parantezli not ve anahtar ipucuna gidiyor. Etiket sütunu 220 piksel, map (dama) düğmeleri yok. Eskiden 38 etiket soldan kesiliyordu. `attrControlGrp` ipucunu kaçışsız bir MEL komutuna yazıyor: ipucunda satır sonu ya da çift tırnak olursa denetim hiç oluşmuyor, bu yüzden ikisi de temizleniyor. GUI kapısının `rslayout` adımı pencereyi denetliyor.
 
 ### Moldavite'nın geçici çözümleri
 

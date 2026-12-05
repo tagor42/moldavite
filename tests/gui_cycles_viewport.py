@@ -6,7 +6,8 @@ What it does (steps chosen by SILICA_VP_STEPS, comma separated; see STEPS for th
            changing the engine switches the panel; Render Settings samples reach the delegate.
   rslayout Render Settings with Moldavite: in every Moldavite tab each label fits its column and no row
            reaches past the bottom of its frame (5 Dec 2026: long labels were cut on the left, a
-           wrapped text hid Render Device). Pictures of each tab go to rslayout/.
+           wrapped text hid Render Device). The same for MayaHydra's Maya to Hydra Settings window
+           of Hydra Cycles (its labels were the settings' keys). Pictures go to rslayout/.
   look     golden scenes (tests/golden_scenes.py) in the Cycles viewport against the
            final-frame Cycles render of the same camera at the viewport's pixel size; a scene
            without lights is black in both (no grey fallback sky), lit by a light added while the
@@ -570,6 +571,35 @@ def step_rslayout():
         (areas[0].widget() if areas and areas[0].widget() is not None else page).grab().save(str(folder / f"{key}.png"))
     cmds.deleteUI("unifiedRenderGlobalsWindow", window=True)
     cmds.setAttr("defaultRenderGlobals.currentRenderer", previous, type="string")
+
+    # MayaHydra's "Maya to Hydra Settings" window for Hydra Cycles (option box of the panel's Renderer
+    # menu). Our MayaHydra labels it with readable names; the settings' keys did not fit.
+    override = "mayaHydraRenderOverride_HdCyclesPlugin"
+
+    def hydra_window():
+        ptr = omui.MQtUtil.findWindow(override + "OptionsWindow")
+        if not ptr:
+            return None
+        keep["hydra"] = window = wrapInstance(int(ptr), QtWidgets.QWidget)
+        return window
+
+    if not cmds.pluginInfo("mayaHydra", q=True, loaded=True):
+        cmds.loadPlugin("mayaHydra")
+    mel.eval(override + "OptionBox")
+    window = yield ("until", hydra_window, 10)
+    checks["rslayout_hydra_window"] = window is not None
+    if window is not None:
+        window.resize(560, 1000)
+        yield ("sleep", 1.5)
+        window = hydra_window()
+        clipped, overflow = _layout_problems(window)
+        record["Hydra Cycles"] = {"clipped": clipped, "overflow": overflow}
+        checks["rslayout_hydra_labels_fit"] = not clipped
+        checks["rslayout_hydra_rows_inside"] = not overflow
+        areas = window.findChildren(QtWidgets.QScrollArea)
+        (areas[0].widget() if areas and areas[0].widget() is not None else window).grab().save(
+            str(folder / "hydra_cycles.png"))
+        cmds.deleteUI(override + "OptionsWindow", window=True)
     log("rslayout", **checks)
     save()
 
