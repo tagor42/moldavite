@@ -118,7 +118,11 @@ re-checks a stage. The `.tar.gz` always unpacks to a folder named `Moldavite-<ve
 These unit tests run against a fake `maya.cmds` and need neither Maya nor a built Cycles
 (some skip when an optional tool such as `oiiotool` is missing). `run-all-tests.zsh` additionally
 runs the live Maya tests (`tests/verify_*.py`) with `mayapy`; those need Maya 2027.3 and the Cycles
-build. Tests that need private or third-party scenes read them from `$SILICA_TEST_ASSETS`
+build. They run four `mayapy` processes at a time, the longest first (`SILICA_SUITE_JOBS=1` runs
+them one by one); each writes its own log, a failure prints its log after the others have run, and
+`SILICA_SUITE_FAIL_FAST=1` starts no new test after the first failure. On a 36 GB M4 Max the suite
+takes about six minutes; six at once sometimes ran out of Metal memory. Tests that need private
+or third-party scenes read them from `$SILICA_TEST_ASSETS`
 (`tests/scoreboard.py` with `tests/bench/shots.json`, `tests/verify_viewport_volumes.py`) and
 are not runnable without your own assets. `tests/gui_cycles_viewport.py` with
 `tests/run-cycles-viewport-gui.zsh` is the GUI viewport harness (needs a GUI Maya session).

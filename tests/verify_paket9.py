@@ -40,7 +40,8 @@ def verify(root: Path) -> None:
         stage = Usd.Stage.Open(str(path))
         mesh = UsdGeom.Mesh(stage.GetPrimAtPath(f"/{sp}"))
         uv = UsdGeom.PrimvarsAPI(mesh.GetPrim()).GetPrimvar("st")
-        return tuple(tuple(tuple(v) for v in values)
+        # Compare the exact values as bytes: a tuple per Gf vector took ~1 ms each (~25 s per export).
+        return tuple(np.asarray(values, dtype=np.float64).tobytes()
                      for values in (mesh.GetPointsAttr().Get(), uv.ComputeFlattened(), mesh.GetNormalsAttr().Get()))
 
     before = exported_mesh("first")
