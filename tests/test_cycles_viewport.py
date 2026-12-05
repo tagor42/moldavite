@@ -461,6 +461,17 @@ class ToggleTests(ViewportTestCase):
         self.assertEqual(self.cmds.panels["modelPanel4"], self.vp.CYCLES_OVERRIDE)
         self.assertEqual(self.vp.toggle(), STORM)
 
+    def test_silica_values_reach_hydra_before_the_first_cycles_frame(self):
+        # Drawn first, hdCycles compiled MayaHydra's own materials and loaded their textures in
+        # another colour space: a second .tx of every texture (GUI txdiag, two files per texture).
+        events = []
+        overrides = types.SimpleNamespace(start=lambda: events.append(("start", self.cmds.panels["modelPanel4"])) or True,
+                                          stop=lambda: None, _STATE={"active": False})
+        with mock.patch.object(self.vp, "_overrides", lambda: overrides), \
+                mock.patch.object(self.cmds, "refresh", side_effect=lambda force=False: events.append(("refresh", force))):
+            self.assertEqual(self.vp.activate(None, "modelPanel4"), self.vp.CYCLES_OVERRIDE)
+        self.assertEqual(events, [("start", self.vp.CYCLES_OVERRIDE), ("refresh", True)])
+
     def test_settings_follow_only_with_a_cycles_panel(self):
         self.assertEqual(self.vp.follow_settings(), {})
         self.vp.activate(None, "modelPanel4")

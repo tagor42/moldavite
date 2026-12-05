@@ -282,11 +282,12 @@ def _restore_panel_flags(panel: str) -> None:
         cmds.modelEditor(panel, e=True, **shown)
 
 
-def _set_override(panel: str, override: str) -> str:
+def _set_override(panel: str, override: str, refresh: bool = True) -> str:
     if override:
         cmds.mayaHydraSetVisibleFramePasses(reset=True)
     cmds.modelEditor(panel, e=True, rendererOverrideName=override)
-    cmds.refresh(force=True)
+    if refresh:
+        cmds.refresh(force=True)
     return panel_override(panel)
 
 
@@ -543,9 +544,13 @@ def activate(engine: str | None = None, panel: str | None = None, notes: bool = 
     if current != CYCLES_OVERRIDE and not (again and target in _PREVIOUS):
         _PREVIOUS[target] = current
     _set_panel_flags(target)
-    result = _set_override(target, CYCLES_OVERRIDE)
+    # Moldavite's values go to Hydra before the panel's first Cycles frame: drawn first, hdCycles
+    # compiled MayaHydra's own materials and loaded their textures in another colour space (a
+    # second .tx of every texture in the cache) before Moldavite's materials replaced them.
+    result = _set_override(target, CYCLES_OVERRIDE, refresh=False)
     _install_watchers()
     _start_overrides()
+    cmds.refresh(force=True)
     _apply_vp2_limit()
     _watch_override(target)
     if notes and not again:
