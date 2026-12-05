@@ -22,6 +22,16 @@
     with joints shown, ran clean with them hidden). Animate in a Viewport 2.0 panel meanwhile.
   - textures on (Shading > Textured): MayaHydra leaves file textures out of a panel that does not
     display textures, and a Moldavite viewport should show them.
+- Viewport 2.0's texture limit (Render Settings > Viewport 2.0 > Texture Max Resolution) is Custom
+  at 128 px while a panel shows the Cycles viewport (silica_vp2_textures; SILICA_VP_VP2_TEXTURE_MAX
+  sets the size, 0 leaves Maya's setting alone). The Textured display above makes Viewport 2.0 load
+  every file texture at full size (81 textures of 4096 px = 6.9 GB in a city scene) although the
+  Hydra override never draws them; Cycles reads the files itself, so the image does not change.
+  Other Viewport 2.0 panels show low-resolution textures meanwhile. The scene's own three values
+  are remembered and put back when the last Moldavite panel leaves the viewport, before every save
+  (applied again after it) and over File > New / Open (applied again, to the new scene's own
+  values, when the viewport is back). The change never marks the scene modified and never enters
+  the undo queue.
 - UVs after File > New / Open: with a Hydra override on through the scene change, Maya gives the
   new scene's materials their untextured viewport shader, so MayaHydra 0.8.3 gets no UVs (textures
   show one colour). Turning the panel's Textured display off and on once after the change makes
@@ -44,6 +54,8 @@ from __future__ import annotations
 import os
 
 from maya import cmds, mel
+
+import silica_vp2_textures as vp2_textures
 
 CYCLES_PLUGIN = "HdCyclesPlugin"
 CYCLES_OVERRIDE = "mayaHydraRenderOverride_" + CYCLES_PLUGIN
@@ -80,13 +92,16 @@ VIEWPORT_NOTES = (
     "Cycles viewport: MayaHydra translates materials and lights itself, not with Moldavite's export, "
     "so it can differ from the Frame Buffer and the final frame (materials through "
     "UsdPreviewSurface: no transmission, SSS, coat or sheen; no mesh lights; render stats, holdouts "
-    "and shadow catchers are not applied). Use the Frame Buffer for the final look."
+    "and shadow catchers are not applied). Use the Frame Buffer for the final look. Other Viewport "
+    "2.0 panels show low-resolution textures while it is on (Viewport 2.0 texture limit, "
+    "SILICA_VP_VP2_TEXTURE_MAX; 0 turns this off)."
 )
 # With Moldavite's scene index (viewport V2): what the viewport does not follow yet.
 VIEWPORT_NOTES_V2 = (
     "Cycles viewport: lights, materials, cameras, curves, mesh lights, render stats, holdouts and "
     "shadow catchers follow the final frame (Moldavite's values over MayaHydra's). The scene notes "
-    "below name what still differs."
+    "below name what still differs. Other Viewport 2.0 panels show low-resolution textures while "
+    "it is on (Viewport 2.0 texture limit, SILICA_VP_VP2_TEXTURE_MAX; 0 turns this off)."
 )
 # Material lobes MayaHydra's UsdPreviewSurface translation drops, per shader type.
 LOST_LOBES = {
@@ -104,7 +119,7 @@ _PREVIOUS: dict[str, str] = {}
 # panel -> its own values of PANEL_FLAGS from before Moldavite's viewport set them.
 _SHOWN: dict[str, dict[str, bool]] = {}
 _STATE: dict = {"scene_callbacks": [], "node_callback": None, "node": None, "pending": set(),
-                "notes_shown": False}
+                "notes_shown": False, "override_callbacks": {}}
 
 
 # --------------------------------------------------------------------------- settings (pure)
@@ -531,6 +546,8 @@ def activate(engine: str | None = None, panel: str | None = None, notes: bool = 
     result = _set_override(target, CYCLES_OVERRIDE)
     _install_watchers()
     _start_overrides()
+    _apply_vp2_limit()
+    _watch_override(target)
     if notes and not again:
         print_scene_notes([target])
     if not again:
@@ -563,6 +580,7 @@ def deactivate(panel: str | None = None, restore: bool = True) -> str:
         result = _set_override(target, "")
     _restore_panel_flags(target)
     _stop_overrides_if_unused()
+    _release_vp2_limit_if_unused()
     return result
 
 
@@ -578,6 +596,7 @@ def set_panel_override(override: str, panel: str | None = None) -> str:
     result = _set_override(target, override)
     _restore_panel_flags(target)
     _stop_overrides_if_unused()
+    _release_vp2_limit_if_unused()
     return result
 
 
@@ -598,6 +617,59 @@ def _stop_overrides_if_unused() -> None:
             _overrides().stop()
         except Exception as exc:
             print(f"[Moldavite] Cycles viewport light values could not stop: {exc}")
+
+
+def _apply_vp2_limit() -> None:
+    """Viewport 2.0's texture limit while a panel shows the Cycles viewport (silica_vp2_textures)."""
+    try:
+        vp2_textures.apply(bool(silica_panels()))
+    except Exception as exc:  # the viewport works without it
+        print(f"[Moldavite] Viewport 2.0 texture limit could not be set: {exc}")
+
+
+def _release_vp2_limit_if_unused() -> None:
+    """The scene's own texture limit back once no panel shows the Cycles viewport."""
+    try:
+        if not silica_panels():
+            vp2_textures.release()
+            _unwatch_overrides()
+    except Exception as exc:
+        print(f"[Moldavite] Viewport 2.0 texture limit could not be put back: {exc}")
+
+
+def _watch_override(panel: str) -> None:
+    """A panel left through its own Renderer menu (not Moldavite's toggle) also puts the texture limit
+    back: Maya's render-override-changed message for the panel checks again at the next idle."""
+    callbacks = _STATE["override_callbacks"]
+    if panel in callbacks:
+        return
+    try:
+        import maya.api.OpenMayaUI as omui
+
+        callbacks[panel] = omui.MUiMessage.add3dViewRenderOverrideChangedCallback(panel, _on_override_changed)
+    except Exception as exc:  # the viewport works without it
+        print(f"[Moldavite] renderer change watch for {panel} failed: {exc}")
+
+
+def _on_override_changed(*_args) -> None:
+    # Deferred: the callback runs inside the switch; the panel's new override is read afterwards.
+    try:
+        cmds.evalDeferred(_release_vp2_limit_if_unused)
+    except Exception as exc:  # a callback must not raise into Maya
+        print(f"[Moldavite] renderer change check failed: {exc}")
+
+
+def _unwatch_overrides() -> None:
+    if not _STATE["override_callbacks"]:
+        return
+    import maya.api.OpenMaya as om
+
+    for callback in _STATE["override_callbacks"].values():
+        try:
+            om.MMessage.removeCallback(callback)
+        except RuntimeError:
+            pass
+    _STATE["override_callbacks"] = {}
 
 
 def toggle(panel: str | None = None) -> str:
@@ -671,6 +743,10 @@ def _before_scene_change(new: bool) -> None:
     with MtoA loaded (or SILICA_VIEWPORT_VP2_ROUND_TRIP=1), go to Viewport 2.0 for the change."""
     import os
 
+    try:
+        vp2_textures.forget()  # the new scene has its own limit; _restore_after_new applies Moldavite's again
+    except Exception as exc:  # a callback must not raise into Maya
+        print(f"[Moldavite] Viewport 2.0 texture limit could not be put back: {exc}")
     panels = silica_panels()
     round_trip = os.environ.get("SILICA_VIEWPORT_VP2_ROUND_TRIP") == "1" or (new and _mtoa_loaded())
     if _STATE.get("restore_pending"):
@@ -721,7 +797,23 @@ def _restore_after_new() -> None:
                 cmds.modelEditor(panel, e=True, displayTextures=PANEL_FLAGS["displayTextures"])
         except Exception as exc:  # a callback must not raise into Maya
             print(f"[Moldavite] viewport could not come back after the scene change: {exc}")
+    _apply_vp2_limit()
     _STATE["restored_at"] = time.time()  # the GUI check times a scene change's render from here
+
+
+def _on_before_save(*_args) -> None:
+    """The scene file gets the scene's own texture limit, never Moldavite's."""
+    try:
+        vp2_textures.before_save()
+    except Exception as exc:  # a callback must not raise into Maya
+        print(f"[Moldavite] Viewport 2.0 texture limit could not be put back: {exc}")
+
+
+def _on_after_save(*_args) -> None:
+    try:
+        vp2_textures.after_save(bool(silica_panels()))
+    except Exception as exc:  # a callback must not raise into Maya
+        print(f"[Moldavite] Viewport 2.0 texture limit could not be applied after the save: {exc}")
 
 
 def _hide_crash_items(panel: str) -> None:
@@ -779,7 +871,9 @@ def _install_watchers() -> None:
     if not _STATE["scene_callbacks"]:
         for message, callback in ((om.MSceneMessage.kBeforeOpen, _on_before_open), (om.MSceneMessage.kAfterOpen, _on_after_new),
                                   (om.MSceneMessage.kBeforeNew, _on_before_new),
-                                  (om.MSceneMessage.kAfterNew, _on_after_new)):
+                                  (om.MSceneMessage.kAfterNew, _on_after_new),
+                                  (om.MSceneMessage.kBeforeSave, _on_before_save),
+                                  (om.MSceneMessage.kAfterSave, _on_after_save)):
             _STATE["scene_callbacks"].append(om.MSceneMessage.addCallback(message, callback))
     _bind_globals()
 
@@ -794,3 +888,8 @@ def remove_watchers() -> None:
             except RuntimeError:
                 pass
     _STATE.update(scene_callbacks=[], node_callback=None, node=None, pending=set())
+    _unwatch_overrides()
+    try:
+        vp2_textures.release()  # the plugin unloads: the scene keeps its own texture limit
+    except Exception as exc:
+        print(f"[Moldavite] Viewport 2.0 texture limit could not be put back: {exc}")

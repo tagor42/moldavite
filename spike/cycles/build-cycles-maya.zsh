@@ -27,7 +27,20 @@
 # and instance transforms and curve points are read over the shutter, and a viewport restart when
 # Cycles' render thread uploads a scene edit before the Hydra render pass sees it
 # (SessionParams::reset_on_scene_update, set by hdCycles only: the edit was accumulated into the
-# running image), with the timing log's 'final' counting the tile's real samples. Then
+# running image), with the timing log's 'final' counting the tile's real samples, and the
+# viewport's memory limits (a Maya with a large scene went to 49 GB on a 36 GB Mac): the
+# concurrent integrator states are capped at the device baseline instead of growing to 4x into
+# memory Metal reports free (SILICA_VP_CONCURRENT_STATES_MAX=n sets another cap, 0 restores Cycles'
+# adaptive behaviour; the user's own CYCLES_CONCURRENT_STATES_MAX wins; util/viewport_memory.h,
+# device/queue.cpp), and the tiled, mip-mapped .tx texture cache is generated (SILICA_TX_CACHE
+# unset: one central folder ~/Library/Caches/Silica/cycles-tx, never next to the user's textures,
+# and off without HOME; off: not generated; a folder path: that folder; a .tx that cannot be
+# written falls back to loading the source image whole), at most SILICA_TX_JOBS (default 2)
+# generations at a time (Cycles started one per image at once: ~350 MB each at 4096^2, 80 textures
+# ~10 GB; a waiting generation notices a scene cancel). All for the viewport's own session only,
+# never the final-frame driver's. Displacement reads the finest mip level of a .tx (zero UV
+# differentials in kernel/geom/shader_data.h shader_setup_from_displace; upstream filtered by the
+# triangle size, so the viewport displaced a blurred map unlike the untiled final frame). Then
 # cycles-final-driver.patch: the silica-cycles-render final-frame driver (USD stage -> beauty, AOVs,
 # Cryptomatte and light-group EXRs at the plugin's paths; --serve keeps the session for Auto-IPR),
 # USD material paths as Cycles shader names (Cryptomatte material names), face-varying and uniform
@@ -35,7 +48,11 @@
 # (subdivision without a viewer refine level), deforming mesh points over the motion blur shutter,
 # the driver's --shutter (motion blur over [--time, --time + shutter], Moldavite's window), and the
 # displacement method from Moldavite's "silica:displacement_method" on the displacement node (true
-# displacement; hdCycles left Cycles' bump default).
+# displacement; hdCycles left Cycles' bump default), and the point compaction of triangle meshes
+# that use only part of their point arrays (MayaHydra's render items hold the whole shape's
+# vertex buffer: the used points are remapped to a dense range and vertex-interpolated arrays
+# gather through the same remap, built once per topology; hydra/mesh_compact.h; in a viewport
+# session SILICA_VP_MESH_COMPACT=0 turns it off).
 set -euo pipefail
 
 here="${0:A:h}"

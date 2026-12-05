@@ -25,7 +25,7 @@ What it does (steps chosen by SILICA_VP_STEPS, comma separated; see STEPS for th
            2.0 round trip with SILICA_VIEWPORT_VP2_ROUND_TRIP=1): the golden texture scene saved and
            opened again against the final frame, and the heavy scene's time from the open to its
            first and its finished Cycles image.
-  skystress  Diagnosis only (3 Dec City Streets crash): crashiso on SILICA_VP_SCENE, then denoiser,
+  skystress  Diagnosis only (3 Dec city scene crash): crashiso on SILICA_VP_SCENE, then denoiser,
            ambient light, sun, selection and Physical Sky & Sun edits while the viewport renders.
   scene    Opt-in. Open a copy of SILICA_VP_SCENE, compare the active frame with the final render,
            observe ten idle seconds, then time ten frame steps and a quick five-frame scrub.
@@ -48,6 +48,10 @@ What it does (steps chosen by SILICA_VP_STEPS, comma separated; see STEPS for th
   texrefresh  opt-in, not in the default steps: a keyed file colorGain follows the time slider; the
            idle check (about once a second) picks up an external edit of a straight-alpha PNG Moldavite
            copies, and a UDIM tile added on disk. SILICA_VP_STEPS=texrefresh.
+  vp2limit  opt-in: Viewport 2.0's texture limit while the Cycles viewport is on
+           (silica_vp2_textures): set and put back, saved files and File > Open keep the scene's
+           own values, no modified flag or undo entry, 0 leaves Maya alone.
+           SILICA_VP_PASSES=vp2limit:vp2limit:0.
   metalfx  opt-in, not in the default steps: switches the Moldavite viewport denoiser from OIDN to
            MetalFX at 1x then 2x, measures first-image and converged timings after a camera move
            and a frame step, verifies depth AOV overlays (selection highlight + grid) without
@@ -881,7 +885,7 @@ def step_crashiso():
 
 
 def step_skystress():
-    """Diagnosis only (3 Dec City Streets crash): crashiso's open and Cycles viewport, then the user's
+    """Diagnosis only (3 Dec city scene crash): crashiso's open and Cycles viewport, then the user's
     actions of that night while it renders: viewport denoiser OIDN <-> MetalFX, an extra ambient light,
     sun moves, selection, a second Physical Sky & Sun rig and deleting the first. Each action is logged
     and saved before it runs, so a crash names the last one."""
@@ -3104,6 +3108,149 @@ def _texrefresh_added_tile(root: Path, record: dict, checks: dict):
     save()
 
 
+def step_vp2limit():
+    """Moldavite's Viewport 2.0 texture limit (silica_vp2_textures) in a real Maya: set while a panel
+    shows the Cycles viewport, the scene's own values back when it leaves, in a saved file and
+    after File > Open; the limit again after a save; no modified flag or undo entry from the
+    limit itself; a value the user changed meanwhile kept; 0 leaves Maya alone; leaving through the
+    panel's own Renderer menu (rendererOverrideName) instead of Moldavite's toggle puts it back too.
+    Informative: the modified flag after a whole toggle, with and without the limit."""
+    import silica_viewport as vp
+    import silica_vp2_textures as vt
+
+    checks = RESULTS.setdefault("vp2limit_checks", {})
+    info = RESULTS.setdefault("vp2limit_info", {})
+    STATE["scene_label"] = "vp2limit"
+    yield from fresh_scene()
+    node = "hardwareRenderingGlobals"
+
+    def values():
+        return (bool(cmds.getAttr(f"{node}.enableTextureMaxRes")), int(cmds.getAttr(f"{node}.textureMaxResMode")),
+                int(cmds.getAttr(f"{node}.textureMaxResolution")))
+
+    def on():
+        if vp.panel_override(panel()) != vp.CYCLES_OVERRIDE:
+            vp.activate(panel=panel())
+
+    def off():
+        if vp.panel_override(panel()) == vp.CYCLES_OVERRIDE:
+            vp.deactivate(panel())
+
+    limit = vt.limit()
+    ours = (True, vt.CUSTOM, limit)
+    off()
+    yield ("sleep", 1.0)
+    info["maya_default"] = values()
+    own = (True, vt.CUSTOM, 1024)
+    cmds.setAttr(f"{node}.enableTextureMaxRes", True)
+    cmds.setAttr(f"{node}.textureMaxResMode", vt.CUSTOM)
+    cmds.setAttr(f"{node}.textureMaxResolution", 1024)
+    cmds.polyCube(name="Vp2LimitCube")
+    path = OUT / "vp2limit.ma"
+    cmds.file(rename=str(path))
+    cmds.file(save=True, type="mayaAscii", force=True)
+    checks["saved_scene_is_unmodified"] = not cmds.file(q=True, modified=True)
+
+    # The limit alone: no modified flag, no undo entry.
+    undo_before = cmds.undoInfo(q=True, undoName=True)
+    vt.apply(True)
+    checks["apply_sets_the_limit"] = values() == ours
+    checks["apply_leaves_the_scene_unmodified"] = not cmds.file(q=True, modified=True)
+    checks["apply_adds_no_undo_entry"] = cmds.undoInfo(q=True, undoName=True) == undo_before
+    vt.release()
+    checks["release_puts_the_own_values_back"] = values() == own
+    checks["release_leaves_the_scene_unmodified"] = not cmds.file(q=True, modified=True)
+    checks["release_adds_no_undo_entry"] = cmds.undoInfo(q=True, undoName=True) == undo_before
+
+    # The viewport on and off.
+    on()
+    yield ("sleep", 2.0)
+    checks["viewport_on_sets_the_limit"] = values() == ours
+    info["modified_after_toggle_on"] = bool(cmds.file(q=True, modified=True))
+    off()
+    yield ("sleep", 1.0)
+    checks["viewport_off_puts_the_own_values_back"] = values() == own
+
+    # A save while the viewport is on: the file has the scene's values, the limit is back after it.
+    on()
+    yield ("sleep", 2.0)
+    cmds.file(save=True, type="mayaAscii", force=True)
+    text = path.read_text(errors="replace")
+    sizes = re.findall(r'setAttr "\.(?:textureMaxResolution|tmr)" (\d+)', text)  # Maya writes short names
+    info["saved_sizes"] = sizes
+    # Maya writes only values that differ from the attribute's default.
+    checks["saved_file_has_the_own_size"] = sizes == ([] if info["maya_default"][2] == 1024 else ["1024"])
+    checks["limit_again_after_the_save"] = values() == ours
+    checks["unmodified_after_the_save"] = not cmds.file(q=True, modified=True)
+
+    # A value the user changes while the limit is set stays.
+    cmds.setAttr(f"{node}.textureMaxResolution", 256)
+    off()
+    yield ("sleep", 1.0)
+    checks["user_change_is_kept"] = values() == (True, vt.CUSTOM, 256)
+    cmds.setAttr(f"{node}.textureMaxResolution", 1024)
+    cmds.file(save=True, type="mayaAscii", force=True)
+
+    # File > Open with the viewport on: the opened scene's values are remembered, the limit is set.
+    on()
+    yield ("sleep", 2.0)
+    cmds.file(str(path), open=True, force=True)
+    yield ("sleep", 3.0)
+    if vp.panel_override(panel()) != vp.CYCLES_OVERRIDE:
+        RESULTS.setdefault("reactivated", []).append("vp2limit")
+        on()
+        yield ("sleep", 2.0)
+    checks["limit_after_file_open"] = values() == ours
+    off()
+    yield ("sleep", 1.0)
+    checks["opened_scene_values_back"] = values() == own
+
+    # 0 leaves Maya alone (and shows whether the toggle alone marks the scene modified).
+    cmds.file(save=True, type="mayaAscii", force=True)
+    os.environ[vt.ENV] = "0"
+    try:
+        on()
+        yield ("sleep", 2.0)
+        checks["zero_leaves_maya_alone"] = values() == own
+        info["modified_after_toggle_on_without_limit"] = bool(cmds.file(q=True, modified=True))
+        off()
+        yield ("sleep", 1.0)
+    finally:
+        os.environ.pop(vt.ENV, None)
+
+    # The modified flag a moment after the limit (Maya may mark it at the next idle).
+    cmds.file(save=True, type="mayaAscii", force=True)
+    vt.apply(True)
+    info["modified_right_after_apply"] = bool(cmds.file(q=True, modified=True))
+    yield ("sleep", 2.0)
+    info["modified_2s_after_apply"] = bool(cmds.file(q=True, modified=True))
+    vt.release()
+    yield ("sleep", 2.0)
+    info["modified_2s_after_release"] = bool(cmds.file(q=True, modified=True))
+    cmds.file(save=True, type="mayaAscii", force=True)
+    on()
+    yield ("sleep", 2.0)
+    info["modified_after_later_toggle_on"] = bool(cmds.file(q=True, modified=True))
+    off()
+    yield ("sleep", 1.0)
+
+    # Leaving through the panel's own Renderer menu (Moldavite's render-override-changed watch).
+    on()
+    yield ("sleep", 2.0)
+    checks["limit_before_the_menu_switch"] = values() == ours
+    cmds.modelEditor(panel(), e=True, rendererOverrideName="")
+    yield ("sleep", 2.0)
+    info["menu_switch_values"] = values()
+    checks["menu_switch_puts_the_own_values_back"] = values() == own
+    on()
+    yield ("sleep", 2.0)
+    checks["limit_again_after_the_menu_switch"] = values() == ours
+    off()
+    yield ("sleep", 1.0)
+    log("vp2limit", checks=checks, info=info)
+    save()
+
+
 def step_texrefresh():
     """Three texture-refresh cases. Not in the default STEPS list: SILICA_VP_STEPS=texrefresh.
 
@@ -4355,7 +4502,7 @@ def main():
                     "griddepth": step_griddepth, "open": step_open,
                     "icons": step_icons, "latency": step_latency, "dispvp": step_dispvp, "scene": step_scene,
                     "crashiso": step_crashiso, "skystress": step_skystress, "volumes": step_volumes,
-                    "displaced": step_displaced}[name]()
+                    "displaced": step_displaced, "vp2limit": step_vp2limit}[name]()
     # The runner samples the threads parked in -[NSAnimation _runBlocking] at "start" and "ending".
     log("ending")
     yield ("sleep", 3.0)

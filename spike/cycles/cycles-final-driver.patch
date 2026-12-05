@@ -282,12 +282,14 @@ index ad5dcb8..0cecdbc 100644
      if (!valueDs) {
        continue;
 diff --git a/src/hydra/mesh.cpp b/src/hydra/mesh.cpp
-index 30c3143..679da40 100644
+index 30c3143..445a645 100644
 --- a/src/hydra/mesh.cpp
 +++ b/src/hydra/mesh.cpp
-@@ -6,9 +6,20 @@
+@@ -5,10 +5,23 @@
+ 
  #include "hydra/mesh.h"
  #include "hydra/geometry.inl"
++#include "hydra/mesh_compact.h"
  #include "hydra/util.h"
 +#include "integrator/denoiser_metalfx_math.h"
  #include "scene/mesh.h"
@@ -299,6 +301,7 @@ index 30c3143..679da40 100644
 +#  include <opensubdiv/far/topologyDescriptor.h>
 +#endif
 +
++#include <pxr/base/tf/getenv.h>
 +#include <pxr/base/gf/range3d.h>
  #include <pxr/base/gf/vec2f.h>
 +#include <pxr/base/gf/vec3f.h>
@@ -306,7 +309,7 @@ index 30c3143..679da40 100644
  #include <pxr/imaging/hd/geomSubsetSchema.h>
  #include <pxr/imaging/hd/legacyDisplayStyleSchema.h>
  #include <pxr/imaging/hd/materialBindingSchema.h>
-@@ -18,8 +29,28 @@
+@@ -18,8 +31,28 @@
  #include <pxr/imaging/hd/sceneIndex.h>
  #include <pxr/imaging/hd/subdivisionTagsSchema.h>
  
@@ -335,7 +338,72 @@ index 30c3143..679da40 100644
  namespace {
  
  void RemoveUVTangents(AttributeSet &attributes, const ustring &name)
-@@ -140,6 +171,416 @@ VtValue ComputeTriangulatedFaceVaryingPrimvar(VtValue value,
+@@ -88,6 +121,64 @@ VtValue ComputeFaceVaryingUVPrimvar(VtValue value,
+   return VtValue(std::move(cornerUVs));
+ }
+ 
++/* Point compaction (hydra/mesh_compact.h) is on unless SILICA_VP_MESH_COMPACT=0 turns it off for a
++ * viewport session. A final-frame (background) session always compacts: its stage meshes have no
++ * unused points, so it is the identity there, and the variable is not passed to the driver. */
++bool MeshCompactEnabled(const HdCyclesSession *hdSession)
++{
++  static const bool offByEnvironment = TfGetenv("SILICA_VP_MESH_COMPACT") == "0";
++  const bool background = hdSession && hdSession->session && hdSession->session->params.background;
++  return background || !offByEnvironment;
++}
++
++/* A vertex- or varying-interpolated array for a triangle mesh with numVerts vertices: gathered
++ * through the point remap when there is one, else cut to numVerts (a primvar longer than the
++ * highest used index + 1, as MayaHydra's whole-shape buffers are; ApplyPrimvars copies the whole
++ * array). Empty when the array is too short for the mesh. Types ApplyPrimvars does not convert
++ * are returned as they are. */
++template<typename T>
++VtValue FitVertexArray(const VtValue &value, const MeshPointRemap *remap, const size_t numVerts)
++{
++  if (!value.IsHolding<T>()) {
++    return value;
++  }
++  const T &in = value.UncheckedGet<T>();
++  if (remap) {
++    if (in.size() < size_t(remap->num_points)) {
++      return VtValue();
++    }
++    T out(remap->compact_size());
++    mesh_point_remap_gather(*remap, in.cdata(), out.data());
++    return VtValue(std::move(out));
++  }
++  if (in.size() == numVerts) {
++    return value;
++  }
++  if (in.size() < numVerts) {
++    return VtValue();
++  }
++  return VtValue(T(in.begin(), in.begin() + numVerts));
++}
++
++VtValue FitVertexPrimvar(const VtValue &value,
++                         const HdType valueType,
++                         const MeshPointRemap *remap,
++                         const size_t numVerts)
++{
++  switch (valueType) {
++    case HdTypeFloat:
++      return FitVertexArray<VtFloatArray>(value, remap, numVerts);
++    case HdTypeFloatVec2:
++      return FitVertexArray<VtVec2fArray>(value, remap, numVerts);
++    case HdTypeFloatVec3:
++      return FitVertexArray<VtVec3fArray>(value, remap, numVerts);
++    case HdTypeFloatVec4:
++      return FitVertexArray<VtVec4fArray>(value, remap, numVerts);
++    default:
++      return value;
++  }
++}
++
+ template<typename T>
+ VtValue ComputeTriangulatedUniformPrimvar(VtValue value, const VtIntArray &primitiveParams)
+ {
+@@ -140,6 +231,416 @@ VtValue ComputeTriangulatedFaceVaryingPrimvar(VtValue value,
    return VtValue();
  }
  
@@ -752,7 +820,7 @@ index 30c3143..679da40 100644
  }  // namespace
  
  Transform convert_transform(const GfMatrix4d &matrix)
-@@ -195,49 +636,113 @@ HdDirtyBits HdCyclesMesh::_PropagateDirtyBits(HdDirtyBits bits) const
+@@ -195,49 +696,113 @@ HdDirtyBits HdCyclesMesh::_PropagateDirtyBits(HdDirtyBits bits) const
              HdChangeTracker::DirtyPrimvar;
    }
  
@@ -873,7 +941,7 @@ index 30c3143..679da40 100644
  
    if (!value.IsHolding<VtVec3fArray>()) {
      TF_WARN("Invalid points data for %s", GetId().GetText());
-@@ -245,25 +750,115 @@ void HdCyclesMesh::PopulatePoints(HdSceneDelegate *sceneDelegate)
+@@ -245,25 +810,130 @@ void HdCyclesMesh::PopulatePoints(HdSceneDelegate *sceneDelegate)
    }
  
    const auto &points = value.UncheckedGet<VtVec3fArray>();
@@ -881,6 +949,11 @@ index 30c3143..679da40 100644
  
 -  TF_VERIFY(points.size() >= static_cast<size_t>(_topology.GetNumPoints()));
 +  TF_VERIFY(points.size() >= numPoints);
++  if (_pointRemap && points.size() < numPoints) {
++    /* Never read past the array (the remap's indices go up to numPoints). */
++    TF_WARN("Too few points for %s: %zu for a topology of %zu", GetId().GetText(), points.size(), numPoints);
++    return;
++  }
 +
 +  constexpr int steps = HdCyclesSession::kMotionSteps;
 +  std::vector<VtVec3fArray> stepPoints(steps);
@@ -955,14 +1028,24 @@ index 30c3143..679da40 100644
 +  else
 +#endif
 +  {
-+    std::copy_n(reinterpret_cast<const packed_float3 *>(points.data()), numPoints, verts);
++    /* A mesh that uses only part of the points (_pointRemap) takes just those: a deforming one
++     * gathers every frame, the remap itself is built once with the topology. */
++    static_assert(sizeof(GfVec3f) == sizeof(packed_float3));
++    auto copyPoints = [&](const VtVec3fArray &source, packed_float3 *dest) {
++      if (_pointRemap) {
++        mesh_point_remap_gather(
++            *_pointRemap, reinterpret_cast<const packed_float3 *>(source.data()), dest);
++      }
++      else {
++        std::copy_n(reinterpret_cast<const packed_float3 *>(source.data()), numPoints, dest);
++      }
++    };
++    copyPoints(points, verts);
 +    if (deforms) {
 +      for (int step = 0; step < steps; ++step) {
 +        if (step != steps / 2) {
-+          std::copy_n(
-+              reinterpret_cast<const packed_float3 *>(stepPoints[step].data()),
-+              numPoints,
-+              attr_P->data_for_write<packed_float3>(attr_P->time_step_to_attr_step(step, steps)));
++          copyPoints(stepPoints[step],
++                     attr_P->data_for_write<packed_float3>(attr_P->time_step_to_attr_step(step, steps)));
 +        }
 +      }
 +    }
@@ -994,7 +1077,7 @@ index 30c3143..679da40 100644
      return;
    }
  
-@@ -273,7 +868,12 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
+@@ -273,7 +943,12 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
    if (interpolation == HdInterpolationCount) {
      return;  // Ignore missing normals
    }
@@ -1008,7 +1091,7 @@ index 30c3143..679da40 100644
  
    if (!value.IsHolding<VtVec3fArray>()) {
      TF_WARN("Invalid normals data for %s", GetId().GetText());
-@@ -283,7 +883,10 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
+@@ -283,7 +958,10 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
    const auto &normals = value.UncheckedGet<VtVec3fArray>();
  
    if (interpolation == HdInterpolationConstant) {
@@ -1020,7 +1103,7 @@ index 30c3143..679da40 100644
  
      const GfVec3f constantNormal = normals[0];
  
-@@ -293,13 +896,20 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
+@@ -293,39 +971,112 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
        N[i] = packed_normal(make_float3(constantNormal[0], constantNormal[1], constantNormal[2]));
      }
    }
@@ -1034,8 +1117,12 @@ index 30c3143..679da40 100644
 +    /* Silica: TF_VERIFY does not stop the copy below, which read past a shorter array and crashed
 +     * the live viewport (MayaHydra render item whose normal buffer count differed from its points,
 +     * a production character rig, 30 Nov 2026). Without authored normals Cycles computes smooth ones. */
++    /* The array must match the topology's points; with a point remap the mesh has only the used
++     * ones (compact_size()) and the array is gathered below. */
++    const size_t meshVerts = _pointRemap ? _pointRemap->compact_size() :
++                                           static_cast<size_t>(_topology.GetNumPoints());
 +    if (normals.size() != static_cast<size_t>(_topology.GetNumPoints()) ||
-+        static_cast<size_t>(_topology.GetNumPoints()) != _geom->num_verts())
++        meshVerts != _geom->num_verts())
 +    {
 +      TF_WARN("Ignoring %zu vertex normals for %s with %d points and %zu mesh vertices",
 +              normals.size(),
@@ -1047,8 +1134,10 @@ index 30c3143..679da40 100644
  
      packed_normal *const N =
          _geom->attributes.add(ATTR_STD_VERTEX_NORMAL)->data_for_write<packed_normal>();
-@@ -307,25 +917,86 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
-       N[i] = packed_normal(make_float3(normals[i][0], normals[i][1], normals[i][2]));
+     for (size_t i = 0; i < _geom->num_verts(); ++i) {
+-      N[i] = packed_normal(make_float3(normals[i][0], normals[i][1], normals[i][2]));
++      const GfVec3f &normal = _pointRemap ? normals[_pointRemap->used[i]] : normals[i];
++      N[i] = packed_normal(make_float3(normal[0], normal[1], normal[2]));
      }
    }
 -  else if (interpolation == HdInterpolationFaceVarying) {
@@ -1145,7 +1234,7 @@ index 30c3143..679da40 100644
  
    const bool subdivision = _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
    AttributeSet &attributes = subdivision ? _geom->subd_attributes : _geom->attributes;
-@@ -415,45 +1086,143 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
+@@ -415,45 +1166,154 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
          HdInterpolation primvarInterpolation = interpolation.first;
          AttributeElement element = interpolation.second;
  
@@ -1193,9 +1282,9 @@ index 30c3143..679da40 100644
 +                valueType,
 +                *_uniformCage->refiner,
 +                primvarInterpolation == HdInterpolationVarying);
-             if (value.IsEmpty()) {
-               continue;
-             }
++            if (value.IsEmpty()) {
++              continue;
++            }
 +            if (std == ATTR_STD_UV) {
 +              const auto &vertUVs = value.UncheckedGet<VtVec2fArray>();
 +              const array<int> &tris = _geom->get_triangles();
@@ -1210,9 +1299,9 @@ index 30c3143..679da40 100644
 +          }
 +          else if (primvarInterpolation == HdInterpolationUniform) {
 +            value = ComputeUniformCageUniformPrimvar(value, valueType, _uniformCage->triBaseFace);
-+            if (value.IsEmpty()) {
-+              continue;
-+            }
+             if (value.IsEmpty()) {
+               continue;
+             }
 +            if (std == ATTR_STD_UV) {
 +              const auto &triUVs = value.UncheckedGet<VtVec2fArray>();
 +              VtVec2fArray cornerUVs;
@@ -1225,19 +1314,19 @@ index 30c3143..679da40 100644
 +              value = VtValue(std::move(cornerUVs));
 +              element = ATTR_ELEMENT_CORNER;
 +            }
-+          }
-+          else if (primvarInterpolation == HdInterpolationConstant && std == ATTR_STD_UV) {
-+            if (!value.IsHolding<VtVec2fArray>() || value.UncheckedGet<VtVec2fArray>().empty()) {
-+              continue;
-+            }
-+            const GfVec2f uv = value.UncheckedGet<VtVec2fArray>()[0];
-+            value = VtValue(VtVec2fArray(numTriangles * 3, uv));
-+            element = ATTR_ELEMENT_CORNER;
            }
 -          else if (primvarInterpolation == HdInterpolationFaceVarying) {
 -            value = ComputeTriangulatedFaceVaryingPrimvar(value, valueType, _util);
 -            if (value.IsEmpty() || !TF_VERIFY(value.GetArraySize() == _geom->num_triangles() * 3))
 -            {
++          else if (primvarInterpolation == HdInterpolationConstant && std == ATTR_STD_UV) {
++            if (!value.IsHolding<VtVec2fArray>() || value.UncheckedGet<VtVec2fArray>().empty()) {
+               continue;
+             }
++            const GfVec2f uv = value.UncheckedGet<VtVec2fArray>()[0];
++            value = VtValue(VtVec2fArray(numTriangles * 3, uv));
++            element = ATTR_ELEMENT_CORNER;
++          }
 +        }
 +        else
 +#endif
@@ -1248,8 +1337,8 @@ index 30c3143..679da40 100644
 +            value = ComputeFaceVaryingUVPrimvar(value, primvarInterpolation, _topology);
 +            if (value.IsEmpty()) {
 +              TF_WARN("Invalid UV data for %s: %s", GetId().GetText(), primvarName.GetText());
-               continue;
-             }
++              continue;
++            }
 +            primvarInterpolation = HdInterpolationFaceVarying;
 +            element = ATTR_ELEMENT_CORNER;
 +          }
@@ -1269,6 +1358,17 @@ index 30c3143..679da40 100644
 +                continue;
 +              }
 +            }
++          }
++        }
++
++        /* Vertex data of a triangle mesh: only the vertices the mesh has (a MayaHydra render item's
++         * arrays hold the whole shape's). */
++        if (!subdivision && !_uniformCage && element == ATTR_ELEMENT_VERTEX) {
++          value = FitVertexPrimvar(
++              value, valueType, _pointRemap.get(), _geom->num_verts());
++          if (value.IsEmpty()) {
++            TF_WARN("Ignoring %s of %s: too few vertex values", primvarName.GetText(), GetId().GetText());
++            continue;
            }
          }
  
@@ -1309,18 +1409,19 @@ index 30c3143..679da40 100644
    /* Tangents are derived from UVs and may include named or fallback maps. */
    for (const AttributeStandard std : {ATTR_STD_UV_TANGENT,
                                        ATTR_STD_UV_TANGENT_SIGN,
-@@ -478,8 +1247,10 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+@@ -478,8 +1338,11 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
  {
    // Clear geometry before populating it again with updated topology
    _geom->clear(true);
 +  _uniformCage.reset();
++  _pointRemap.reset();
  
    const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
 +  const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
    const HdLegacyDisplayStyleSchema displayStyleSchema = HdLegacyDisplayStyleSchema::GetFromParent(
        prim.dataSource);
  
-@@ -487,6 +1258,18 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+@@ -487,6 +1350,18 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
    if (auto ds = displayStyleSchema.GetRefineLevel()) {
      refineLevel = ds->GetTypedValue(0.0f);
    }
@@ -1339,7 +1440,7 @@ index 30c3143..679da40 100644
    bool flatShadingEnabled = false;
    if (auto ds = displayStyleSchema.GetFlatShadingEnabled()) {
      flatShadingEnabled = ds->GetTypedValue(0.0f);
-@@ -560,7 +1343,21 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+@@ -560,7 +1435,21 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
    _topology.SetGeomSubsets(geomSubsetsList);
  
    const TfToken subdivScheme = _topology.GetScheme();
@@ -1362,7 +1463,7 @@ index 30c3143..679da40 100644
      _geom->set_subdivision_type(Mesh::SUBDIVISION_LINEAR);
    }
    else if (subdivScheme == PxOsdOpenSubdivTokens->catmullClark && _topology.GetRefineLevel() > 0) {
-@@ -616,6 +1413,278 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+@@ -616,18 +1505,312 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
    const VtIntArray vertIndx = _topology.GetFaceVertexIndices();
    const VtIntArray vertCounts = _topology.GetFaceVertexCounts();
  
@@ -1641,7 +1742,45 @@ index 30c3143..679da40 100644
    if (!subdivision) {
      VtVec3iArray triangles;
      _util.ComputeTriangleIndices(&triangles, &_primitiveParams);
-@@ -643,34 +1712,49 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+ 
+-    _geom->resize_mesh(_topology.GetNumPoints(), triangles.size());
++    /* A mesh that uses clearly fewer points than its arrays hold (a MayaHydra render item) keeps
++     * only the used ones. Built here, once per topology; PopulatePoints and the vertex primvars
++     * gather through it. */
++    static_assert(sizeof(GfVec3i) == 3 * sizeof(int));
++    std::vector<int> toCompact;
++    if (MeshCompactEnabled(static_cast<const HdCyclesSession *>(
++            sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam())))
++    {
++      auto remap = std::make_unique<MeshPointRemap>();
++      if (mesh_point_remap_build(reinterpret_cast<const int *>(triangles.data()),
++                                 triangles.size() * 3,
++                                 _topology.GetNumPoints(),
++                                 *remap,
++                                 toCompact))
++      {
++        _pointRemap = std::move(remap);
++      }
++    }
++
++    _geom->resize_mesh(_pointRemap ? _pointRemap->compact_size() :
++                                     size_t(_topology.GetNumPoints()),
++                       triangles.size());
+ 
+     int *geom_indices = _geom->get_triangles().data();
+     for (size_t i = 0; i < _primitiveParams.size(); ++i) {
+       const GfVec3i triangle = triangles[i];
+-      geom_indices[i * 3 + 0] = triangle[0];
+-      geom_indices[i * 3 + 1] = triangle[1];
+-      geom_indices[i * 3 + 2] = triangle[2];
++      for (int corner = 0; corner < 3; ++corner) {
++        geom_indices[i * 3 + corner] = _pointRemap ? toCompact[size_t(triangle[corner])] :
++                                                     triangle[corner];
++      }
+     }
+ 
+     int *shader = _geom->get_shader().data();
+@@ -643,34 +1826,49 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
      _geom->tag_smooth_modified();
    }
    else {
@@ -1711,7 +1850,7 @@ index 30c3143..679da40 100644
  
      size_t numCorners = 0;
      for (const int vertCount : vertCounts) {
-@@ -688,7 +1772,6 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+@@ -688,7 +1886,6 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
      int *subd_num_corners = _geom->get_subd_num_corners().data();
      int *subd_ptex_offset = _geom->get_subd_ptex_offset().data();
  
@@ -1719,7 +1858,7 @@ index 30c3143..679da40 100644
      int ptex_offset = 0;
      size_t faceIndex = 0;
      size_t indexOffset = 0;
-@@ -703,6 +1786,15 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+@@ -703,6 +1900,15 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
        indexOffset += vertCount;
      }
  
@@ -1735,7 +1874,7 @@ index 30c3143..679da40 100644
      std::copy_n(faceShaders.data(), faceShaders.size(), _geom->get_subd_shader().data());
      std::ranges::fill(_geom->get_subd_smooth(), smooth);
  
-@@ -713,45 +1805,105 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+@@ -713,45 +1919,105 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
      _geom->tag_subd_smooth_modified();
      _geom->tag_subd_ptex_offset_modified();
  
@@ -1818,9 +1957,7 @@ index 30c3143..679da40 100644
 +    else if (!creaseIndices.empty() || !creaseWeights.empty()) {
 +      warnInvalidCreases();
 +    }
- 
--        indexOffset += creaseLength;
--        creaseLengthOffset++;
++
 +    if (!_geom->get_subd_vert_creases().empty() || !_geom->get_subd_vert_creases_weight().empty())
 +    {
 +      array<int> emptyVertCreases;
@@ -1828,7 +1965,9 @@ index 30c3143..679da40 100644
 +      _geom->set_subd_vert_creases(emptyVertCreases);
 +      _geom->set_subd_vert_creases_weight(emptyVertCreasesWeight);
 +    }
-+
+ 
+-        indexOffset += creaseLength;
+-        creaseLengthOffset++;
 +    const VtIntArray cornerIndices = subdivTags.GetCornerIndices();
 +    const VtFloatArray cornerWeights = subdivTags.GetCornerWeights();
 +    if (!cornerIndices.empty() || !cornerWeights.empty()) {
@@ -1863,19 +2002,20 @@ index 30c3143..679da40 100644
      _geom->set_subd_dicing_rate(1.0f);
      _geom->set_subd_max_level(_topology.GetRefineLevel());
      if (!_instances.empty()) {
-@@ -764,6 +1916,7 @@ void HdCyclesMesh::Finalize(PXR_NS::HdRenderParam *renderParam)
+@@ -764,6 +2030,8 @@ void HdCyclesMesh::Finalize(PXR_NS::HdRenderParam *renderParam)
  {
    _topology = HdMeshTopology();
    _primitiveParams.clear();
 +  _uniformCage.reset();
++  _pointRemap.reset();
  
    HdCyclesGeometry<PXR_NS::HdMesh, Mesh>::Finalize(renderParam);
  }
 diff --git a/src/hydra/mesh.h b/src/hydra/mesh.h
-index ac1b38d..c4ed8c4 100644
+index ac1b38d..46b8f83 100644
 --- a/src/hydra/mesh.h
 +++ b/src/hydra/mesh.h
-@@ -8,6 +8,8 @@
+@@ -8,9 +8,15 @@
  #include "hydra/config.h"
  #include "hydra/geometry.h"
  
@@ -1884,7 +2024,14 @@ index ac1b38d..c4ed8c4 100644
  #include <pxr/imaging/hd/mesh.h>
  #include <pxr/imaging/hd/meshUtil.h>
  
-@@ -23,6 +25,8 @@ class HdCyclesMesh final : public HdCyclesGeometry<PXR_NS::HdMesh, CCL_NS::Mesh>
++namespace CCL_NS {
++struct MeshPointRemap;
++}
++
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+ class HdCyclesMesh final : public HdCyclesGeometry<PXR_NS::HdMesh, CCL_NS::Mesh> {
+@@ -23,6 +29,8 @@ class HdCyclesMesh final : public HdCyclesGeometry<PXR_NS::HdMesh, CCL_NS::Mesh>
    void Finalize(PXR_NS::HdRenderParam *renderParam) override;
  
   private:
@@ -1893,7 +2040,7 @@ index ac1b38d..c4ed8c4 100644
    PXR_NS::HdDirtyBits _PropagateDirtyBits(PXR_NS::HdDirtyBits bits) const override;
  
    void Populate(PXR_NS::HdSceneDelegate *sceneDelegate,
-@@ -32,13 +36,15 @@ class HdCyclesMesh final : public HdCyclesGeometry<PXR_NS::HdMesh, CCL_NS::Mesh>
+@@ -32,13 +40,18 @@ class HdCyclesMesh final : public HdCyclesGeometry<PXR_NS::HdMesh, CCL_NS::Mesh>
    void PopulatePoints(PXR_NS::HdSceneDelegate *sceneDelegate);
    void PopulateNormals(PXR_NS::HdSceneDelegate *sceneDelegate);
  
@@ -1907,6 +2054,9 @@ index ac1b38d..c4ed8c4 100644
    PXR_NS::VtIntArray _primitiveParams;
 +  bool _subdivisionFromPrimvar = false;
 +  std::unique_ptr<UniformCage> _uniformCage;
++  /* The used points of a triangle mesh that only uses part of its point arrays (a MayaHydra render
++   * item); set by PopulateTopology, null (identity) otherwise. See hydra/mesh_compact.h. */
++  std::unique_ptr<CCL_NS::MeshPointRemap> _pointRemap;
  };
  
  HDCYCLES_NAMESPACE_CLOSE_SCOPE
@@ -4324,3 +4474,117 @@ index 0000000..d255fa3
 +  }
 +  return 0;
 +}
+diff --git a/src/hydra/mesh_compact.h b/src/hydra/mesh_compact.h
+new file mode 100644
+index 0000000..7a3ef90
+--- /dev/null
++++ b/src/hydra/mesh_compact.h
+@@ -0,0 +1,108 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation / Silica
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++/* Point compaction of a triangle mesh (hdCycles mesh.cpp), kept free of USD and Cycles types so
++ * tests/test_mesh_compact.cpp can run it standalone.
++ *
++ * MayaHydra (render item mode) sends one Hydra mesh per Maya render item (one per material of a
++ * shape). Each item's points, normals and vertex primvars hold the WHOLE shape's vertex buffer,
++ * but its faceVertexIndices only use its own part. Cycles sizes a mesh by the highest index + 1
++ * (HdMeshTopology::GetNumPoints), so a 1582 item scene held 35 M vertices instead of 3 M.
++ *
++ * The remap maps the points a mesh really uses to a dense range (compact index -> original index,
++ * ascending, so the vertex order is kept). The same gather applies to every vertex- and
++ * varying-interpolated array; face-varying, uniform and constant data are untouched. It is built
++ * once per topology (HdCyclesMesh::PopulateTopology), so a deforming mesh, whose points change
++ * every frame, only gathers. A mesh that uses (nearly) all its points gets no remap at all. */
++
++#include <cstddef>
++#include <vector>
++
++CCL_NAMESPACE_BEGIN
++
++struct MeshPointRemap {
++  /* The original vertex range: highest index + 1 (what the point arrays must at least hold). */
++  int num_points = 0;
++  /* Compact index -> original index, ascending. Empty: no remap (identity). */
++  std::vector<int> used;
++
++  bool active() const
++  {
++    return !used.empty();
++  }
++  size_t compact_size() const
++  {
++    return used.size();
++  }
++};
++
++/* A remap is worth its cost when at least this many points, and this share (1/8) of the range,
++ * are unused. */
++constexpr int kMeshCompactMinUnused = 16;
++constexpr int kMeshCompactUnusedShare = 8;
++
++/* Build the remap from the corner indices of the triangles. Returns false (and leaves `remap`
++ * inactive) when every point or nearly every point is used, when an index lies outside
++ * [0, num_points), or when there are no corners. Otherwise `to_compact` holds the new index of
++ * every used original index (num_points entries, -1 for the unused ones). */
++inline bool mesh_point_remap_build(const int *corners,
++                                   const size_t num_corners,
++                                   const int num_points,
++                                   MeshPointRemap &remap,
++                                   std::vector<int> &to_compact)
++{
++  remap = MeshPointRemap();
++  to_compact.clear();
++  if (num_points <= 0 || num_corners == 0 || corners == nullptr) {
++    return false;
++  }
++
++  std::vector<char> seen(size_t(num_points), 0);
++  size_t used_count = 0;
++  for (size_t i = 0; i < num_corners; ++i) {
++    const int index = corners[i];
++    if (index < 0 || index >= num_points) {
++      return false;
++    }
++    if (!seen[size_t(index)]) {
++      seen[size_t(index)] = 1;
++      ++used_count;
++    }
++  }
++
++  const size_t unused = size_t(num_points) - used_count;
++  if (unused < size_t(kMeshCompactMinUnused) ||
++      unused * size_t(kMeshCompactUnusedShare) < size_t(num_points))
++  {
++    return false;
++  }
++
++  remap.num_points = num_points;
++  remap.used.reserve(used_count);
++  to_compact.assign(size_t(num_points), -1);
++  for (int i = 0; i < num_points; ++i) {
++    if (seen[size_t(i)]) {
++      to_compact[size_t(i)] = int(remap.used.size());
++      remap.used.push_back(i);
++    }
++  }
++  return true;
++}
++
++/* dst[i] = src[used[i]] for every compact index; src must hold at least remap.num_points
++ * elements, dst remap.compact_size(). */
++template<typename T> inline void mesh_point_remap_gather(const MeshPointRemap &remap,
++                                                         const T *src,
++                                                         T *dst)
++{
++  const size_t count = remap.used.size();
++  const int *used = remap.used.data();
++  for (size_t i = 0; i < count; ++i) {
++    dst[i] = src[used[i]];
++  }
++}
++
++CCL_NAMESPACE_END

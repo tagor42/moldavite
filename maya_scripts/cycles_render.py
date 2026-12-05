@@ -144,6 +144,15 @@ VIEWPORT_ENV_KEYS = frozenset({
     "CYCLES_HYDRA_TIMING_LOG",
     "CYCLES_HYDRA_SNAPSHOT_DIR",
     "SILICA_CYCLES_OCIO_CONFIG",
+    # Viewport memory (hdcycles-viewport.patch, cycles-final-driver.patch): the concurrent states cap,
+    # the .tx texture cache (folder, and how many are generated at a time) and the mesh point
+    # compaction switch, and Viewport 2.0's texture limit while the viewport is on
+    # (silica_vp2_textures; the final-frame process never touches Maya). A final render keeps Cycles' own.
+    "SILICA_VP_CONCURRENT_STATES_MAX",
+    "SILICA_TX_CACHE",
+    "SILICA_TX_JOBS",
+    "SILICA_VP_MESH_COMPACT",
+    "SILICA_VP_VP2_TEXTURE_MAX",
 })
 
 

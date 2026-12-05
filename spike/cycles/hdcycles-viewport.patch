@@ -2520,18 +2520,20 @@ index 2d38231..3bc385c 100644
 +
  HDCYCLES_NAMESPACE_CLOSE_SCOPE
 diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
-index 1eb7dd8..a9d58fd 100644
+index 1eb7dd8..c3203b3 100644
 --- a/src/hydra/render_delegate.cpp
 +++ b/src/hydra/render_delegate.cpp
-@@ -17,11 +17,20 @@
+@@ -17,13 +17,25 @@
  #include "hydra/render_pass.h"
  #include "hydra/session.h"
  #include "hydra/volume.h"
++#include "device/queue.h"
 +#include "scene/camera.h"
  #include "scene/integrator.h"
  #include "scene/scene.h"
  #include "session/session.h"
 +#include "util/colorspace.h"
++#include "util/viewport_memory.h"
  
 +#ifdef WITH_OCIO
 +#  include <OpenColorIO/OpenColorIO.h>
@@ -2543,13 +2545,39 @@ index 1eb7dd8..a9d58fd 100644
 +#include <pxr/imaging/hd/resourceRegistry.h>
  #include <pxr/imaging/hgi/tokens.h>
  
++
  HDCYCLES_NAMESPACE_OPEN_SCOPE
-@@ -68,10 +77,38 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
+ 
+ TF_DEFINE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);
+@@ -63,15 +75,61 @@ const TfTokenVector kSupportedBPrimTypes = {
+ #endif
+ };
+ 
++/* Silica: the concurrent integrator states of a viewport session. Cycles grows them up to 4x the
++ * baseline into the memory Metal reports free, which ignores the host application's own (a Maya
++ * with a large scene went past the machine's memory). The cap is the baseline unless
++ * SILICA_VP_CONCURRENT_STATES_MAX says otherwise (n states; 0: Cycles' adaptive behaviour);
++ * CYCLES_CONCURRENT_STATES_MAX set by the user wins over both (device/queue.cpp). Only a viewport
++ * session gets here: the final-frame driver builds its own background session. */
++void ApplyViewportStatesCap()
++{
++  const std::string value = TfGetenv("SILICA_VP_CONCURRENT_STATES_MAX");
++  int cap = 0;
++  if (!viewport_states_cap_parse(value, cap)) {
++    TF_WARN("hdCycles: ignoring SILICA_VP_CONCURRENT_STATES_MAX='%s' (not a count >= 0)",
++            value.c_str());
++  }
++  device_queue_set_concurrent_states_cap(cap);
++}
++
+ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
+ {
    SessionParams params;
    params.threads = 0;
    params.background = false;
 -  params.use_resolution_divider = false;
 +  params.reset_on_scene_update = true;
++  ApplyViewportStatesCap();
 +  /* Fast low-resolution first samples while navigating, as in Blender's viewport. The output
 +   * driver upscales reduced-resolution tiles, so on that path this is safe for final renders too:
 +   * the last samples are always at full resolution (pixel size 1).
@@ -2584,7 +2612,7 @@ index 1eb7dd8..a9d58fd 100644
    // Pull all setting that contribute to device creation first
    it = settings.find(HdCyclesRenderSettingsTokens->threads);
    if (it != settings.end()) {
-@@ -118,6 +155,36 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
+@@ -118,6 +176,36 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
    return params;
  }
  
@@ -2621,7 +2649,7 @@ index 1eb7dd8..a9d58fd 100644
  }  // namespace
  
  HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
-@@ -125,13 +192,39 @@ HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
+@@ -125,13 +213,39 @@ HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
                                     const bool keep_nodes)
      : HdRenderDelegate()
  {
@@ -2662,7 +2690,7 @@ index 1eb7dd8..a9d58fd 100644
      {
        continue;
      }
-@@ -156,6 +249,11 @@ bool HdCyclesDelegate::IsDisplaySupported() const
+@@ -156,6 +270,11 @@ bool HdCyclesDelegate::IsDisplaySupported() const
  {
  #if defined(_WIN32) && defined(WITH_HYDRA_DISPLAY_DRIVER)
    return _hgi && _hgi->GetAPIName() == HgiTokens->OpenGL;
@@ -2674,7 +2702,7 @@ index 1eb7dd8..a9d58fd 100644
  #else
    return false;
  #endif
-@@ -183,7 +281,10 @@ HdRenderParam *HdCyclesDelegate::GetRenderParam() const
+@@ -183,7 +302,10 @@ HdRenderParam *HdCyclesDelegate::GetRenderParam() const
  
  HdResourceRegistrySharedPtr HdCyclesDelegate::GetResourceRegistry() const
  {
@@ -2686,7 +2714,7 @@ index 1eb7dd8..a9d58fd 100644
  }
  
  bool HdCyclesDelegate::IsPauseSupported() const
-@@ -306,6 +407,7 @@ void HdCyclesDelegate::CommitResources(HdChangeTracker *tracker)
+@@ -306,6 +428,7 @@ void HdCyclesDelegate::CommitResources(HdChangeTracker *tracker)
  
    const SceneLock lock(_renderParam.get());
  
@@ -2694,7 +2722,7 @@ index 1eb7dd8..a9d58fd 100644
    _renderParam->UpdateScene();
  }
  
-@@ -336,15 +438,19 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
+@@ -336,15 +459,19 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
      status += " | " + substatus;
    }
  
@@ -2717,7 +2745,7 @@ index 1eb7dd8..a9d58fd 100644
  }
  
  HdAovDescriptor HdCyclesDelegate::GetDefaultAovDescriptor(const TfToken &name) const
-@@ -392,6 +498,31 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
+@@ -392,6 +519,31 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
        HdCyclesRenderSettingsTokens->sampleOffset,
        VtValue(0),
    });
@@ -2749,7 +2777,7 @@ index 1eb7dd8..a9d58fd 100644
  
    for (const SocketType &socket : scene->integrator->type->inputs) {
      descriptors.push_back({socket.ui_name.string(),
-@@ -406,6 +537,12 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
+@@ -406,6 +558,12 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
  {
    Scene *const scene = _renderParam->session->scene.get();
    Session *const session = _renderParam->session;
@@ -2762,7 +2790,7 @@ index 1eb7dd8..a9d58fd 100644
  
    if (key == HdCyclesRenderSettingsTokens->stageMetersPerUnit) {
      _renderParam->SetStageMetersPerUnit(
-@@ -425,6 +562,32 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
+@@ -425,6 +583,32 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
      samples = std::min(std::max(1, samples), max_samples);
      session->set_samples(samples);
    }
@@ -2795,7 +2823,7 @@ index 1eb7dd8..a9d58fd 100644
    else if (key == HdCyclesRenderSettingsTokens->sampleOffset) {
      session->params.sample_subset_offset = VtValue::Cast<int>(value).GetWithDefault(
          session->params.sample_subset_offset);
-@@ -432,6 +595,70 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
+@@ -432,6 +616,70 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
      session->params.use_sample_subset = session->params.sample_subset_offset > 0;
      ++_settingsVersion;
    }
@@ -2866,7 +2894,7 @@ index 1eb7dd8..a9d58fd 100644
    else {
      const std::string &keyString = key.GetString();
      if (keyString.rfind("cycles:integrator:", 0) == 0) {
-@@ -442,6 +669,10 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
+@@ -442,6 +690,10 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
        }
      }
    }
@@ -2877,7 +2905,7 @@ index 1eb7dd8..a9d58fd 100644
  }
  
  VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
-@@ -455,12 +686,18 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
+@@ -455,12 +707,18 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
    if (key == HdCyclesRenderSettingsTokens->stageUpAxis) {
      return VtValue(_renderParam->GetStageUpAxis());
    }
@@ -2896,7 +2924,7 @@ index 1eb7dd8..a9d58fd 100644
    if (key == HdCyclesRenderSettingsTokens->timeLimit) {
      return VtValue(session->params.time_limit);
    }
-@@ -470,6 +707,18 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
+@@ -470,6 +728,18 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
    if (key == HdCyclesRenderSettingsTokens->sampleOffset) {
      return VtValue((session->params.use_sample_subset) ? session->params.sample_subset_offset : 0);
    }
@@ -3146,10 +3174,10 @@ index 85be5ae..e505103 100644
  *PXR*
 +_HdCyclesSetImageCallback
 diff --git a/src/hydra/session.cpp b/src/hydra/session.cpp
-index 9c5c558..4f35bee 100644
+index 9c5c558..12edffe 100644
 --- a/src/hydra/session.cpp
 +++ b/src/hydra/session.cpp
-@@ -4,16 +4,23 @@
+@@ -4,15 +4,24 @@
   * SPDX-License-Identifier: Apache-2.0 */
  
  #include "hydra/session.h"
@@ -3164,16 +3192,17 @@ index 9c5c558..4f35bee 100644
  #include "scene/shader_graph.h"
  #include "scene/shader_nodes.h"
  #include "session/session.h"
- 
++#include "util/viewport_memory.h"
++
 +#include <set>
 +
 +#include <pxr/base/tf/diagnostic.h>
++#include <pxr/base/tf/getenv.h>
 +#include <pxr/imaging/hd/collectionExpressionEvaluator.h>
-+
+ 
  HDCYCLES_NAMESPACE_OPEN_SCOPE
  
- namespace {
-@@ -26,6 +33,37 @@ const std::unordered_map<TfToken, PassType, TfToken::HashFunctor> kAovToPass = {
+@@ -26,6 +35,69 @@ const std::unordered_map<TfToken, PassType, TfToken::HashFunctor> kAovToPass = {
      {HdAovTokens->instanceId, PASS_AOV_VALUE},
  };
  
@@ -3208,10 +3237,42 @@ index 9c5c558..4f35bee 100644
 +  return true;
 +}
 +
++/* Scene parameters of a viewport session (Silica): the tiled, mip-mapped texture cache. Cycles
++ * loads an image that has no .tx whole, and a sRGB PNG under Silica's ACEScg scene linear becomes
++ * half float (83 4K textures: 10.6 GB); with a .tx only the tiles a ray needs are loaded, at the
++ * mip level it needs, from the file's own (8 bit sRGB) data. hdCycles' default SceneParams()
++ * never generate the .tx.
++ *
++ * SILICA_TX_CACHE (viewport only; a final-frame driver builds its own scene parameters):
++ *   unset      generate missing .tx files into one central folder,
++ *              $HOME/Library/Caches/Silica/cycles-tx (never next to the user's textures; without
++ *              HOME, off)
++ *   off        generate nothing (a .tx that already exists is still used)
++ *   <path>     generate into this one folder (absolute; a relative path is relative to each
++ *              texture, as in Cycles)
++ * A .tx that cannot be written (read-only folder, no disk space) falls back to loading the
++ * source image whole, as without the cache (image_oiio.cpp: make_tx failure). How many .tx files
++ * are generated at a time is SILICA_TX_JOBS (image_oiio.cpp). */
++SceneParams ViewportSceneParams(const SessionParams &sessionParams)
++{
++  SceneParams params;
++  if (sessionParams.background) {
++    return params;
++  }
++
++  const ViewportTxCache setting = viewport_tx_cache_parse(TfGetenv("SILICA_TX_CACHE"), TfGetenv("HOME"));
++  if (!setting.generate) {
++    return params; /* use_texture_cache stays on (existing .tx), no generation */
++  }
++  params.auto_texture_cache = true;
++  params.texture_cache_path = setting.path;
++  return params;
++}
++
  }  // namespace
  
  SceneLock::SceneLock(const HdRenderParam *renderParam)
-@@ -39,6 +77,17 @@ SceneLock::~SceneLock() = default;
+@@ -39,19 +111,36 @@ SceneLock::~SceneLock() = default;
  HdCyclesSession::HdCyclesSession(Session *session_, const bool keep_nodes)
      : session(session_), keep_nodes(keep_nodes), _ownCyclesSession(false)
  {
@@ -3229,7 +3290,8 @@ index 9c5c558..4f35bee 100644
  }
  
  HdCyclesSession::HdCyclesSession(const SessionParams &params)
-@@ -46,12 +95,18 @@ HdCyclesSession::HdCyclesSession(const SessionParams &params)
+-    : session(new Session(params, SceneParams())), keep_nodes(false), _ownCyclesSession(true)
++    : session(new Session(params, ViewportSceneParams(params))), keep_nodes(false), _ownCyclesSession(true)
  {
    Scene *const scene = session->scene.get();
  
@@ -3250,7 +3312,7 @@ index 9c5c558..4f35bee 100644
  
      graph->connect(bgNode->output("Background"), graph->output()->input("Surface"));
  
-@@ -60,30 +115,69 @@ HdCyclesSession::HdCyclesSession(const SessionParams &params)
+@@ -60,30 +149,69 @@ HdCyclesSession::HdCyclesSession(const SessionParams &params)
    }
  
    // Wire up object color in default surface material
@@ -3258,8 +3320,7 @@ index 9c5c558..4f35bee 100644
 -    unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
 +  SyncDefaultSurfaceDeformDeltaAOV();
 +}
- 
--    ObjectInfoNode *objectNode = graph->create_node<ObjectInfoNode>();
++
 +bool HdCyclesSession::DeformAovEnabled() const
 +{
 +  return session && session->params.deform_aov_enabled();
@@ -3271,7 +3332,7 @@ index 9c5c558..4f35bee 100644
 +    return;
 +  }
  
--    DiffuseBsdfNode *diffuseNode = graph->create_node<DiffuseBsdfNode>();
+-    ObjectInfoNode *objectNode = graph->create_node<ObjectInfoNode>();
 +  const SceneLock lock(this);
 +  Scene *const scene = lock.scene;
 +  Shader *const defaultSurface = scene->default_surface;
@@ -3297,33 +3358,34 @@ index 9c5c558..4f35bee 100644
 +    return;
 +  }
  
+-    DiffuseBsdfNode *diffuseNode = graph->create_node<DiffuseBsdfNode>();
++  unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+ 
 -    graph->connect(objectNode->output("Color"), diffuseNode->input("Color"));
 -    graph->connect(diffuseNode->output("BSDF"), graph->output()->input("Surface"));
-+  unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
++  ObjectInfoNode *objectNode = graph->create_node<ObjectInfoNode>();
  
 -    // Create the instanceId AOV output
 -    const ustring instanceId(HdAovTokens->instanceId.GetString());
-+  ObjectInfoNode *objectNode = graph->create_node<ObjectInfoNode>();
++  DiffuseBsdfNode *diffuseNode = graph->create_node<DiffuseBsdfNode>();
  
 -    OutputAOVNode *aovNode = graph->create_node<OutputAOVNode>();
 -    aovNode->set_name(instanceId);
-+  DiffuseBsdfNode *diffuseNode = graph->create_node<DiffuseBsdfNode>();
- 
--    AttributeNode *instanceIdNode = graph->create_node<AttributeNode>();
--    instanceIdNode->set_attribute(instanceId);
 +  graph->connect(objectNode->output("Color"), diffuseNode->input("Color"));
 +  graph->connect(diffuseNode->output("BSDF"), graph->output()->input("Surface"));
  
--    graph->connect(instanceIdNode->output("Fac"), aovNode->input("Value"));
+-    AttributeNode *instanceIdNode = graph->create_node<AttributeNode>();
+-    instanceIdNode->set_attribute(instanceId);
 +  // Create the instanceId AOV output
 +  const ustring instanceId(HdAovTokens->instanceId.GetString());
+ 
+-    graph->connect(instanceIdNode->output("Fac"), aovNode->input("Value"));
++  OutputAOVNode *aovNode = graph->create_node<OutputAOVNode>();
++  aovNode->set_name(instanceId);
  
 -    scene->default_surface->set_graph(std::move(graph));
 -    scene->default_surface->tag_update(scene);
 -  }
-+  OutputAOVNode *aovNode = graph->create_node<OutputAOVNode>();
-+  aovNode->set_name(instanceId);
-+
 +  AttributeNode *instanceIdNode = graph->create_node<AttributeNode>();
 +  instanceIdNode->set_attribute(instanceId);
 +
@@ -3336,7 +3398,7 @@ index 9c5c558..4f35bee 100644
  }
  
  HdCyclesSession::~HdCyclesSession()
-@@ -133,6 +227,304 @@ void HdCyclesSession::FlushDeletedNodes()
+@@ -133,6 +261,304 @@ void HdCyclesSession::FlushDeletedNodes()
    }
  }
  
@@ -3641,7 +3703,7 @@ index 9c5c558..4f35bee 100644
  void HdCyclesSession::UpdateScene()
  {
    Scene *const scene = session->scene.get();
-@@ -142,17 +534,16 @@ void HdCyclesSession::UpdateScene()
+@@ -142,17 +568,16 @@ void HdCyclesSession::UpdateScene()
    // Update background depending on presence of a background light
    if (scene->light_manager->need_update()) {
      Light *background_light = nullptr;
@@ -3661,7 +3723,7 @@ index 9c5c558..4f35bee 100644
          break;
        }
      }
-@@ -160,21 +551,16 @@ void HdCyclesSession::UpdateScene()
+@@ -160,21 +585,16 @@ void HdCyclesSession::UpdateScene()
      if (!background_light) {
        scene->background->set_shader(scene->default_background);
        scene->background->set_transparent(true);
@@ -3687,7 +3749,7 @@ index 9c5c558..4f35bee 100644
      scene->background->tag_update(scene);
    }
  }
-@@ -188,7 +574,10 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+@@ -188,7 +608,10 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
    scene->delete_nodes(set<Pass *>(scene_passes.begin(), scene_passes.end()));
  
    // Update passes with requested AOV bindings
@@ -3699,7 +3761,7 @@ index 9c5c558..4f35bee 100644
    for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
      const auto cyclesAov = kAovToPass.find(aovBinding.aovName);
      if (cyclesAov == kAovToPass.end()) {
-@@ -209,6 +598,8 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+@@ -209,6 +632,8 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
  
  void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)
  {
@@ -10689,7 +10751,7 @@ index 5ca8462..e0c5a1e 100644
  }
  
 diff --git a/src/device/queue.cpp b/src/device/queue.cpp
-index 1259310..7ff4e66 100644
+index 1259310..acbfee0 100644
 --- a/src/device/queue.cpp
 +++ b/src/device/queue.cpp
 @@ -2,6 +2,7 @@
@@ -10700,7 +10762,11 @@ index 1259310..7ff4e66 100644
  #include <climits>
  #include <iomanip>
  
-@@ -16,6 +17,27 @@
+@@ -13,9 +14,38 @@
+ #include "util/log.h"
+ #include "util/string.h"
+ #include "util/time.h"
++#include "util/viewport_memory.h"
  
  CCL_NAMESPACE_BEGIN
  
@@ -10717,6 +10783,13 @@ index 1259310..7ff4e66 100644
 +  g_queue_d2h.fetch_add(1, std::memory_order_relaxed);
 +}
 +
++static std::atomic<int> g_states_cap{-1};
++
++void device_queue_set_concurrent_states_cap(const int cap)
++{
++  g_states_cap.store(cap, std::memory_order_relaxed);
++}
++
 +DeviceQueueCounts device_queue_counts()
 +{
 +  DeviceQueueCounts counts;
@@ -10728,8 +10801,30 @@ index 1259310..7ff4e66 100644
  DeviceQueue::DeviceQueue(Device *device) : device(device)
  {
    DCHECK_NE(device, nullptr);
+@@ -32,6 +62,21 @@ static void env_override(const char *name, int &value)
+ int DeviceQueue::num_concurrent_states(const size_t state_size) const
+ {
+   ConcurrentStatesParams params = concurrent_states_params();
++
++  /* Silica: the viewport's cap (util/viewport_memory.h), before the environment so that the
++   * user's own CYCLES_CONCURRENT_STATES_MAX (and the others below) still win. */
++  const int states_cap = g_states_cap.load(std::memory_order_relaxed);
++  if (states_cap >= 0) {
++    const int baseline = params.baseline;
++    const int max_states = params.max;
++    if (viewport_states_cap_apply(
++            params, states_cap, getenv("CYCLES_CONCURRENT_STATES_MAX") != nullptr))
++    {
++      LOG_INFO << "Silica: capping concurrent states for the viewport: " << baseline
++               << " baseline, max " << max_states << " -> " << params.max;
++    }
++  }
++
+   env_override("CYCLES_CONCURRENT_STATES_BASELINE", params.baseline);
+   env_override("CYCLES_CONCURRENT_STATES_MIN", params.min);
+   env_override("CYCLES_CONCURRENT_STATES_MAX", params.max);
 diff --git a/src/device/queue.h b/src/device/queue.h
-index 7c8804a..1c046a0 100644
+index 7c8804a..32808d3 100644
 --- a/src/device/queue.h
 +++ b/src/device/queue.h
 @@ -5,6 +5,7 @@
@@ -10740,7 +10835,7 @@ index 7c8804a..1c046a0 100644
  
  #include "device/kernel.h"
  
-@@ -21,6 +22,16 @@ class device_memory;
+@@ -21,6 +22,24 @@ class device_memory;
  
  struct KernelWorkTile;
  
@@ -10753,6 +10848,14 @@ index 7c8804a..1c046a0 100644
 +void device_queue_count_sync();
 +void device_queue_count_d2h();
 +DeviceQueueCounts device_queue_counts();
++
++/* Silica: cap on the concurrent integrator states of the queues created from now on, for an
++ * interactive (viewport) session. Metal's free memory ignores the host application's own, so the
++ * adaptive growth beyond the baseline (up to 4x) over-subscribes the machine under a DCC.
++ * cap < 0: none (Cycles' adaptive behaviour, the default); 0: the device's baseline; n > 0: n.
++ * CYCLES_CONCURRENT_STATES_MAX set by the user wins over the cap. A background (final frame)
++ * session never sets it. */
++void device_queue_set_concurrent_states_cap(int cap);
 +
  /* Container for device kernel arguments with type correctness ensured by API. */
  struct DeviceKernelArguments {
@@ -12064,3 +12167,331 @@ index 6088415..1d14b69 100644
  KERNEL_STRUCT_MEMBER(integrator, float2, pixel_jitter)
  KERNEL_STRUCT_END(KernelIntegrator)
  
+diff --git a/src/util/viewport_memory.h b/src/util/viewport_memory.h
+new file mode 100644
+index 0000000..f11c386
+--- /dev/null
++++ b/src/util/viewport_memory.h
+@@ -0,0 +1,226 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation / Silica
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++/* The settings that keep a Cycles viewport session (hdCycles in Maya) inside the machine's memory,
++ * as pure functions on strings and numbers so tests/test_viewport_memory.cpp can run them
++ * standalone. They are read from the environment in hydra/render_delegate.cpp (states cap) and
++ * hydra/session.cpp (tx cache); device/queue.cpp applies the states cap. A final-frame session
++ * never calls them.
++ *
++ * Concurrent integrator states. Cycles grows them up to 4x the baseline into the memory Metal
++ * reports free, which ignores the host application's own, so a viewport next to a large Maya
++ * scene over-subscribes the machine. SILICA_VP_CONCURRENT_STATES_MAX:
++ *   unset or empty  cap at the device's baseline (4194304 on Apple GPUs)
++ *   n > 0           cap at n states
++ *   0               no cap: Cycles' adaptive behaviour
++ * The user's own CYCLES_CONCURRENT_STATES_MAX wins over all of them.
++ *
++ * Texture cache. SILICA_TX_CACHE:
++ *   unset or empty  generate missing .tx files into one central folder,
++ *                   $HOME/Library/Caches/Silica/cycles-tx (nothing is written next to the
++ *                   user's textures, and a final-frame render, which only looks in the default
++ *                   "blender_tx" place, never picks the viewport's files up); without HOME: off
++ *   off | 0 | false | no | none (any case)
++ *                   generate nothing (a .tx that already exists is still used)
++ *   anything else   generate into this folder (absolute: one central cache; relative: relative to
++ *                   each texture, as in Cycles)
++ *
++ * Texture cache jobs. Cycles generates the .tx files of all images at once (one make_tx per image
++ * in its metadata loading, 80 4K textures in ten milliseconds), each holding the image as float
++ * plus mip levels: ~10 GB at once. SILICA_TX_JOBS (>= 1, default 2) is the number of generations
++ * that run at a time in the process; the others wait (and notice a cancel while they wait). */
++
++#include <algorithm>
++#include <cctype>
++#include <cerrno>
++#include <climits>
++#include <chrono>
++#include <condition_variable>
++#include <cstdlib>
++#include <functional>
++#include <mutex>
++#include <string>
++
++CCL_NAMESPACE_BEGIN
++
++/* The cap for device_queue_set_concurrent_states_cap: -1 none, 0 the device's baseline, n > 0 n.
++ * False (and the baseline cap) when the text is not a count >= 0. */
++inline bool viewport_states_cap_parse(const std::string &text, int &cap)
++{
++  cap = 0;
++  if (text.empty()) {
++    return true;
++  }
++  char *end = nullptr;
++  errno = 0;
++  const long parsed = std::strtol(text.c_str(), &end, 10);
++  if (end == text.c_str() || *end != '\0' || errno == ERANGE || parsed < 0 || parsed > INT_MAX) {
++    return false;
++  }
++  cap = (parsed == 0) ? -1 : int(parsed);
++  return true;
++}
++
++/* Apply the cap to the device's concurrent states parameters (any struct with int baseline, min
++ * and max). The user's CYCLES_CONCURRENT_STATES_MAX being set (`user_max`) leaves them alone.
++ * Returns whether anything changed. */
++template<typename Params>
++inline bool viewport_states_cap_apply(Params &params, const int cap, const bool user_max)
++{
++  if (cap < 0 || user_max) {
++    return false;
++  }
++  const int limit = (cap == 0) ? params.baseline : cap;
++  if (limit >= params.max && limit >= params.baseline) {
++    return false;
++  }
++  params.baseline = std::min(params.baseline, limit);
++  params.min = std::min(params.min, limit);
++  params.max = limit;
++  return true;
++}
++
++struct ViewportTxCache {
++  /* Generate missing .tx files (SceneParams::auto_texture_cache). */
++  bool generate = true;
++  /* SceneParams::texture_cache_path: empty is Cycles' default place (next to each texture). */
++  std::string path;
++};
++
++/* The central cache of an unset SILICA_TX_CACHE. */
++inline std::string viewport_tx_cache_default_path(const std::string &home)
++{
++  return home + "/Library/Caches/Silica/cycles-tx";
++}
++
++/* `home` is $HOME: the central cache needs it, so without it an unset setting means off. */
++inline ViewportTxCache viewport_tx_cache_parse(const std::string &text, const std::string &home)
++{
++  ViewportTxCache setting;
++  std::string lower = text;
++  std::transform(lower.begin(), lower.end(), lower.begin(), [](const unsigned char c) {
++    return char(std::tolower(c));
++  });
++  if (lower == "off" || lower == "0" || lower == "false" || lower == "no" || lower == "none") {
++    setting.generate = false;
++    return setting;
++  }
++  if (text.empty()) {
++    if (home.empty() || home[0] != '/') {
++      setting.generate = false;
++      return setting;
++    }
++    setting.path = viewport_tx_cache_default_path(home);
++    return setting;
++  }
++  setting.path = text;
++  return setting;
++}
++
++constexpr int kViewportTxJobsDefault = 2;
++
++/* SILICA_TX_JOBS: a count >= 1. Empty gives the default; anything else (and 0, negatives,
++ * overflow) gives the default and false so the caller can warn. */
++inline bool viewport_tx_jobs_parse(const std::string &text, int &jobs)
++{
++  jobs = kViewportTxJobsDefault;
++  if (text.empty()) {
++    return true;
++  }
++  char *end = nullptr;
++  errno = 0;
++  const long parsed = std::strtol(text.c_str(), &end, 10);
++  if (end == text.c_str() || *end != '\0' || errno == ERANGE || parsed < 1 || parsed > 1024) {
++    return false;
++  }
++  jobs = int(parsed);
++  return true;
++}
++
++/* At most `limit` holders at a time. A waiter polls `cancel` and gives up when it says true,
++ * so a cancelled scene update (a viewport reset) never waits for the slots to free up. */
++class TxJobLimiter {
++ public:
++  explicit TxJobLimiter(const int limit) : limit_(limit < 1 ? 1 : limit) {}
++
++  /* True with a slot taken (call release()); false when cancelled, no slot taken. */
++  bool acquire(const std::function<bool()> &cancel,
++               const std::chrono::milliseconds poll = std::chrono::milliseconds(50))
++  {
++    std::unique_lock<std::mutex> lock(mutex_);
++    while (true) {
++      if (cancel && cancel()) {
++        return false;
++      }
++      if (running_ < limit_) {
++        ++running_;
++        if (running_ > peak_) {
++          peak_ = running_;
++        }
++        return true;
++      }
++      freed_.wait_for(lock, poll);
++    }
++  }
++
++  void release()
++  {
++    {
++      const std::lock_guard<std::mutex> lock(mutex_);
++      if (running_ > 0) {
++        --running_;
++      }
++    }
++    freed_.notify_one();
++  }
++
++  int running() const
++  {
++    const std::lock_guard<std::mutex> lock(mutex_);
++    return running_;
++  }
++  /* The most holders there ever were (tests, diagnostics). */
++  int peak() const
++  {
++    const std::lock_guard<std::mutex> lock(mutex_);
++    return peak_;
++  }
++
++ private:
++  mutable std::mutex mutex_;
++  std::condition_variable freed_;
++  const int limit_;
++  int running_ = 0;
++  int peak_ = 0;
++};
++
++/* A slot for the scope; check acquired() (false: cancelled while waiting). */
++class TxJobSlot {
++ public:
++  TxJobSlot(TxJobLimiter &limiter, const std::function<bool()> &cancel)
++      : limiter_(limiter), acquired_(limiter.acquire(cancel))
++  {
++  }
++  ~TxJobSlot()
++  {
++    if (acquired_) {
++      limiter_.release();
++    }
++  }
++  TxJobSlot(const TxJobSlot &) = delete;
++  TxJobSlot &operator=(const TxJobSlot &) = delete;
++
++  bool acquired() const
++  {
++    return acquired_;
++  }
++
++ private:
++  TxJobLimiter &limiter_;
++  const bool acquired_;
++};
++
++CCL_NAMESPACE_END
+diff --git a/src/scene/image_oiio.cpp b/src/scene/image_oiio.cpp
+index a88bf68..c8acffd 100644
+--- a/src/scene/image_oiio.cpp
++++ b/src/scene/image_oiio.cpp
+@@ -7,12 +7,14 @@
+ #include "util/image.h"
+ #include "util/image_maketx.h"
+ #include "util/image_metadata.h"
++#include "util/log.h"
+ #include "util/path.h"
+ #include "util/progress.h"
+ #include "util/string.h"
+ #include "util/types_base.h"
+ #include "util/types_image.h"
+ #include "util/unique_ptr.h"
++#include "util/viewport_memory.h"
+ 
+ CCL_NAMESPACE_BEGIN
+ 
+@@ -24,6 +26,23 @@ CCL_NAMESPACE_BEGIN
+  * need careful testing as other parts of the software uses file handles too. */
+ static CacheLimiter<ImageInput> cache_limiter_image_input(128);
+ 
++/* Silica: at most SILICA_TX_JOBS (default 2) .tx files are generated at a time in the process.
++ * ImageManager loads the metadata of all images in a parallel_for, so without this every image
++ * of a large scene generated its .tx at once (80 4K textures: ~10 GB of float buffers). */
++static TxJobLimiter &tx_job_limiter()
++{
++  static TxJobLimiter limiter([]() {
++    int jobs = kViewportTxJobsDefault;
++    const char *value = getenv("SILICA_TX_JOBS");
++    if (!viewport_tx_jobs_parse(value ? value : "", jobs)) {
++      LOG_WARNING << "Ignoring SILICA_TX_JOBS='" << value << "' (not a count >= 1), using "
++                  << jobs;
++    }
++    return jobs;
++  }());
++  return limiter;
++}
++
+ OIIOImageLoader::OIIOImageLoader(const string &filepath) : original_filepath_(filepath) {}
+ 
+ OIIOImageLoader::~OIIOImageLoader() = default;
+@@ -63,13 +82,21 @@ bool OIIOImageLoader::load_metadata(ImageMetaData &metadata,
+         return cancelled;
+       };
+ 
+-      if (!make_tx(filepath,
+-                   texture_cache_filepath_,
+-                   params.colorspace,
+-                   params.alpha_type,
+-                   IMAGE_FORMAT_PLAIN,
+-                   cancel))
++      /* A waiting job notices a cancel (a scene reset), so it never blocks one. */
++      bool generated = false;
+       {
++        const TxJobSlot slot(tx_job_limiter(), cancel);
++        if (slot.acquired()) {
++          generated = make_tx(filepath,
++                              texture_cache_filepath_,
++                              params.colorspace,
++                              params.alpha_type,
++                              IMAGE_FORMAT_PLAIN,
++                              cancel);
++        }
++      }
++
++      if (!generated) {
+         texture_cache_filepath_.clear();
+         if (cancelled) {
+           params.metadata_incomplete = true;
+diff --git a/src/kernel/geom/shader_data.h b/src/kernel/geom/shader_data.h
+index ed9525f..1047af8 100644
+--- a/src/kernel/geom/shader_data.h
++++ b/src/kernel/geom/shader_data.h
+@@ -291,14 +291,12 @@ ccl_device void shader_setup_from_displace(KernelGlobals kg,
+   sd->wi = sd->N;
+ 
+ #ifdef __RAY_DIFFERENTIALS__
+-  /* Set ray differentials based on triangle size for texture filtering.
+-   * The parametric step across the triangle is 1.0, giving dPdx = dPdu
+-   * and dPdy = dPdv.
+-   * TODO: consider computing this based on all triangles adjacent to the vertex. */
+-  sd->du.dx = 1.0f;
+-  sd->du.dy = 0.0f;
+-  sd->dv.dx = 0.0f;
+-  sd->dv.dy = 1.0f;
++  /* Silica: zero UV differentials, so displacement reads the finest mip level of a tiled (.tx)
++   * texture. Upstream filters by the triangle size; the viewport, which uses the texture cache,
++   * then displaced a blurred map while the final frame, which loads its textures untiled and is
++   * measured against Arnold, used the full one. dP still follows the triangle. */
++  sd->du = differential_zero();
++  sd->dv = differential_zero();
+   sd->dP = 0.5f * (len(sd->dPdu) + len(sd->dPdv));
+ #endif
+ }

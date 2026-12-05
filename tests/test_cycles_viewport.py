@@ -172,6 +172,7 @@ class ViewportTestCase(unittest.TestCase):
                                                      "silica_maya": silica})
         self.modules.start()
         sys.modules.pop("silica_viewport", None)
+        sys.modules.pop("silica_vp2_textures", None)
         import silica_viewport
 
         self.vp = silica_viewport
@@ -181,6 +182,9 @@ class ViewportTestCase(unittest.TestCase):
         silica_viewport._STATE["notes_shown"] = True
         self.watchers = mock.patch.object(silica_viewport, "_install_watchers", lambda: None)
         self.watchers.start()
+        # Maya's render-override-changed message (needs maya.api.OpenMayaUI; test_vp2_texture_limit)
+        self.override_watch = mock.patch.object(silica_viewport, "_watch_override", lambda panel: None)
+        self.override_watch.start()
         if "HdCyclesPlugin" in self.renderers:
             self.enterContext(mock.patch.object(silica_viewport, "require_renderer"))
         self.notes = mock.patch.object(silica_viewport, "scene_facts", lambda panels=(): {})  # needs Maya
@@ -193,8 +197,10 @@ class ViewportTestCase(unittest.TestCase):
         self.overrides.stop()
         self.notes.stop()
         self.watchers.stop()
+        self.override_watch.stop()
         self.modules.stop()
         sys.modules.pop("silica_viewport", None)
+        sys.modules.pop("silica_vp2_textures", None)
 
 
 class SettingsTests(ViewportTestCase):

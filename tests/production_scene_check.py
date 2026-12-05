@@ -1515,7 +1515,7 @@ def _pair_lights(silica_lights, mtoa_lights):
 
 # MtoA 5.6 exports Maya's blinn and phong without their normalCamera input (bump and tangent-space normal
 # maps alike; lambert, standardSurface and aiStandardSurface keep it). Measured with arnoldExportAss on
-# 1 Dec 2026 (City Streets: 40 normal maps). Moldavite keeps the normal map, as Maya's viewport does: a known
+# 1 Dec 2026 (a city scene: 40 normal maps). Moldavite keeps the normal map, as Maya's viewport does: a known
 # Arnold difference, not a Moldavite bug.
 ARNOLD_DROPS_NORMAL_CAMERA = ('blinn', 'phong')
 ARNOLD_DROPPED_NORMAL_REASON = ('MtoA 5.6 does not export normalCamera on blinn/phong shaders; Moldavite applies '

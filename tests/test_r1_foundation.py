@@ -45,6 +45,11 @@ VIEWPORT_ENV = {
     "CYCLES_HYDRA_TIMING_LOG": "/tmp/viewport_timing.jsonl",
     "CYCLES_HYDRA_SNAPSHOT_DIR": "/tmp/viewport_snapshots",
     "SILICA_CYCLES_OCIO_CONFIG": "/tmp/viewport_ocio.ocio",
+    "SILICA_VP_CONCURRENT_STATES_MAX": "1048576",
+    "SILICA_TX_CACHE": "/tmp/viewport_tx_cache",
+    "SILICA_TX_JOBS": "4",
+    "SILICA_VP_MESH_COMPACT": "0",
+    "SILICA_VP_VP2_TEXTURE_MAX": "64",
 }
 
 # Variables a final-frame render reads: they must survive.
