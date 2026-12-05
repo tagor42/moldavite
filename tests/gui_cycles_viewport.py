@@ -4,6 +4,9 @@ What it does (steps chosen by SILICA_VP_STEPS, comma separated; see STEPS for th
   wiring   MayaHydra lists HdCyclesPlugin through Moldavite.mod alone; the IPR toggle shows the
            Render Settings engine's delegate and restores the panel's previous renderer;
            changing the engine switches the panel; Render Settings samples reach the delegate.
+  rslayout Render Settings with Moldavite: in every Moldavite tab each label fits its column and no row
+           reaches past the bottom of its frame (5 Dec 2026: long labels were cut on the left, a
+           wrapped text hid Render Device). Pictures of each tab go to rslayout/.
   look     golden scenes (tests/golden_scenes.py) in the Cycles viewport against the
            final-frame Cycles render of the same camera at the viewport's pixel size; a scene
            without lights is black in both (no grey fallback sky), lit by a light added while the
@@ -116,7 +119,7 @@ import numpy as np  # noqa: E402
 OUT = Path(os.environ["SILICA_VP_OUT"])
 SNAP_DIR = Path(os.environ["CYCLES_HYDRA_SNAPSHOT_DIR"])
 TIMING = Path(os.environ["CYCLES_HYDRA_TIMING_LOG"])
-STEPS = [s for s in os.environ.get("SILICA_VP_STEPS", "wiring,look,lights,dome,camera,curves,objects,motion,open,displaced,latency").split(",") if s]
+STEPS = [s for s in os.environ.get("SILICA_VP_STEPS", "wiring,rslayout,look,lights,dome,camera,curves,objects,motion,open,displaced,latency").split(",") if s]
 SPP_SQRT = int(round(math.sqrt(int(os.environ.get("SILICA_VP_SPP", "64")))))
 EDIT_WINDOW = float(os.environ.get("SILICA_VP_EDIT_WINDOW", "6"))
 CONVERGE_TIMEOUT = float(os.environ.get("SILICA_VP_TIMEOUT", "90"))
@@ -492,6 +495,84 @@ def mark_edit():
 
 
 # --------------------------------------------------------------------------- steps
+
+def _layout_problems(page) -> tuple[list, list]:
+    """Labels whose text is wider than the label, and rows that reach past the bottom of their layout."""
+    from PySide6 import QtWidgets
+
+    clipped, overflow = [], []
+    for label in page.findChildren(QtWidgets.QLabel):
+        if not label.isVisibleTo(page) or label.wordWrap() or not label.text().strip() or label.width() <= 0:
+            continue
+        need = label.fontMetrics().horizontalAdvance(label.text())
+        have = label.contentsRect().width() - 2 * label.margin() - max(label.indent(), 0)
+        if need > have + 1:
+            clipped.append({"text": label.text(), "need": need, "have": have})
+    for button in page.findChildren(QtWidgets.QAbstractButton):
+        if button.isVisibleTo(page) and button.text().strip() and button.sizeHint().width() > button.width() + 1:
+            clipped.append({"text": button.text(), "need": button.sizeHint().width(), "have": button.width()})
+    for widget in page.findChildren(QtWidgets.QWidget):
+        parent = widget.parentWidget()
+        if (parent is None or not widget.isVisibleTo(page) or widget.height() <= 0
+                or isinstance(parent, QtWidgets.QScrollArea) or parent.objectName() == "qt_scrollarea_viewport"):
+            continue
+        over = widget.geometry().bottom() - parent.rect().bottom()
+        if over > 1:
+            overflow.append({"widget": f"{type(widget).__name__}:{widget.objectName()}",
+                             "parent": parent.objectName(), "px": over})
+    return clipped, overflow
+
+
+def step_rslayout():
+    from PySide6 import QtWidgets
+    from shiboken6 import isValid, wrapInstance
+
+    keep = {}
+
+    def renderer_tabs():
+        # Keep the window wrapper alive: when it is collected, shiboken invalidates the child wrappers.
+        ptr = omui.MQtUtil.findWindow("unifiedRenderGlobalsWindow")
+        if not ptr:
+            return None
+        keep["window"] = window = wrapInstance(int(ptr), QtWidgets.QWidget)
+        for tabs in window.findChildren(QtWidgets.QTabWidget):
+            names = [tabs.tabText(i) for i in range(tabs.count())] if isValid(tabs) and tabs.isVisible() else []
+            if "Common" in names and len(names) > 1:
+                return tabs
+        return None
+
+    previous = cmds.getAttr("defaultRenderGlobals.currentRenderer")
+    cmds.setAttr("defaultRenderGlobals.currentRenderer", "silica", type="string")
+    mel.eval("unifiedRenderGlobalsWindow")
+    record = RESULTS["rslayout"] = {}
+    checks = RESULTS["rslayout_checks"] = {}
+    tabs = yield ("until", renderer_tabs, 20)
+    checks["rslayout_window"] = tabs is not None
+    names = [tabs.tabText(i) for i in range(tabs.count())] if tabs is not None else []
+    folder = OUT / "rslayout"
+    folder.mkdir(parents=True, exist_ok=True)
+    for index, name in enumerate(names):
+        if name == "Common":  # Maya's own tab
+            continue
+        renderer_tabs().setCurrentIndex(index)
+        yield ("sleep", 2.0)
+        tabs = renderer_tabs()
+        page = tabs.currentWidget() if tabs is not None and tabs.currentIndex() == index else None
+        key = re.sub(r"\W+", "_", name.lower()).strip("_")
+        if page is None:
+            checks[f"rslayout_{key}_shown"] = False
+            continue
+        clipped, overflow = _layout_problems(page)
+        record[name] = {"clipped": clipped, "overflow": overflow}
+        checks[f"rslayout_{key}_labels_fit"] = not clipped
+        checks[f"rslayout_{key}_rows_inside"] = not overflow
+        areas = page.findChildren(QtWidgets.QScrollArea)
+        (areas[0].widget() if areas and areas[0].widget() is not None else page).grab().save(str(folder / f"{key}.png"))
+    cmds.deleteUI("unifiedRenderGlobalsWindow", window=True)
+    cmds.setAttr("defaultRenderGlobals.currentRenderer", previous, type="string")
+    log("rslayout", **checks)
+    save()
+
 
 def step_wiring():
     import silica_maya as silica
@@ -4492,7 +4573,7 @@ def main():
     log("start", steps=STEPS, panel=target, pixels=RESULTS["viewport_pixels"], mtoa=RESULTS["mtoa_loaded"])
     for name in STEPS:
         RESULTS.setdefault("ran", []).append(name)
-        yield from {"wiring": step_wiring, "look": step_look, "lights": step_lights, "links": step_links,
+        yield from {"wiring": step_wiring, "rslayout": step_rslayout, "look": step_look, "lights": step_lights, "links": step_links,
                     "proxylinks": step_proxy_links,
                     "dome": step_dome, "camera": step_camera,
                     "curves": step_curves, "objects": step_objects, "motion": step_motion,

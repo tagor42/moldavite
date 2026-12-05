@@ -365,7 +365,8 @@ def show_library_dialog():
                 rig_v = QtWidgets.QVBoxLayout(rig_w)
                 rig_v.setSpacing(8)
                 for key, spec in LIGHT_RIG_PRESETS.items():
-                    box = QtWidgets.QGroupBox(spec["label"])
+                    # Qt takes a single "&" in a group box title as a mnemonic and does not draw it.
+                    box = QtWidgets.QGroupBox(spec["label"].replace("&", "&&"))
                     bv = QtWidgets.QHBoxLayout(box)
                     lbl = QtWidgets.QLabel(spec["description"])
                     lbl.setWordWrap(True)

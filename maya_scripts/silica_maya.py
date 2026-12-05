@@ -1614,7 +1614,10 @@ def _build_tab_sampling() -> None:
             preset_menu, e=True,
             changeCommand=lambda *_: apply_quality_preset(cmds.optionMenuGrp(preset_menu, q=True, select=True) - 1),
         )
-        cmds.text(label=_cycles_status_text(), align="left", wordWrap=True)
+        # One read-only row: a wrapped text grows past the height Maya gave the frame and cuts off the
+        # next row (Render Device).
+        status = _cycles_status_text().strip()
+        cmds.textFieldGrp(label="Cycles", text=status.removeprefix("Cycles: "), editable=False, annotation=status)
         cmds.attrEnumOptionMenuGrp(label="Render Device", attribute=f"{g}.executionMode", annotation=_TIPS["execution_mode"])
         cmds.setParent("..")
         cmds.setParent("..")
@@ -1630,8 +1633,8 @@ def _build_tab_sampling() -> None:
         cmds.attrControlGrp(label="Cycles Sampling Seed", attribute=f"{g}.samplingSeed")
         cmds.attrControlGrp(label="Lock Cycles Sampling Pattern", attribute=f"{g}.lockSamplingPattern",
                             annotation="Use the same seed for every frame in a sequence.")
-        cmds.attrControlGrp(label="Cycles Time Limit (seconds)", attribute=f"{g}.renderTimeLimitSeconds",
-                            annotation="Per final frame. Set to 0 for unlimited rendering.")
+        cmds.attrControlGrp(label="Cycles Time Limit", attribute=f"{g}.renderTimeLimitSeconds",
+                            annotation="Seconds per final frame. Set to 0 for unlimited rendering.")
         cmds.setParent("..")
         cmds.setParent("..")
 
@@ -1662,8 +1665,9 @@ def _build_tab_sampling() -> None:
         cmds.frameLayout(label="Environment & Sun", collapsable=True, collapse=False, marginWidth=8, marginHeight=6)
         cmds.columnLayout(adjustableColumn=True, rowSpacing=5)
         _button_row([
-            {"label": "Environment & Sun Controls...", "command": lambda *_: show_environment_controls()},
-            {"label": "Create Physical Sky & Sun", "command": lambda *_: create_physical_sky_sun()},
+            # Qt takes a single "&" in button and menu texts as a mnemonic and does not draw it.
+            {"label": "Environment && Sun Controls...", "command": lambda *_: show_environment_controls()},
+            {"label": "Create Physical Sky && Sun", "command": lambda *_: create_physical_sky_sun()},
         ])
         cmds.setParent("..")
         cmds.setParent("..")
@@ -1672,6 +1676,8 @@ def _build_tab_sampling() -> None:
 
 
 def _build_tab_color_denoise() -> None:
+    from silica_render_settings_ui import SETTING_TOOLTIPS
+
     g = ensure_globals_node()
     _push_ae_ui_template()
     try:
@@ -1683,12 +1689,7 @@ def _build_tab_color_denoise() -> None:
         cmds.attrEnumOptionMenuGrp(
             label="Final / Sequence Denoiser",
             attribute=f"{g}.finalDenoiser",
-            annotation="OIDN is the default for final frames. MetalFX on final frames is experimental: on stills it is currently slower than OIDN and further from a converged render than the undenoised image (Metal GPU, no shutter motion blur).",
-        )
-        cmds.text(
-            label="   OIDN is the default for final frames. MetalFX on final frames is experimental and lower quality (falls back to OIDN with shutter motion blur or a shadow catcher).",
-            align="left",
-            wordWrap=True,
+            annotation="OIDN is the default for final frames. MetalFX on final frames is experimental: on stills it is currently slower than OIDN and further from a converged render than the undenoised image (Metal GPU; falls back to OIDN with shutter motion blur or a shadow catcher).",
         )
         cmds.attrEnumOptionMenuGrp(label="OIDN Device", attribute=f"{g}.oidnDevice")
         cmds.attrEnumOptionMenuGrp(label="OIDN Quality", attribute=f"{g}.oidnQuality")
@@ -1711,8 +1712,10 @@ def _build_tab_color_denoise() -> None:
         cmds.attrFieldSliderGrp(label="Gamma (2.2 = sRGB)", attribute=f"{g}.gamma", min=1.0, max=3.0)
         cmds.attrControlGrp(label="OCIO Config (.ocio)", attribute=f"{g}.ocioConfigPath")
         cmds.button(label="Browse OCIO Config (.ocio)...", command=browse_ocio_config)
-        cmds.attrControlGrp(label="OCIO Display (Blank = Default)", attribute=f"{g}.ocioDisplay")
-        cmds.attrControlGrp(label="OCIO View (Blank = Default)", attribute=f"{g}.ocioView")
+        cmds.attrControlGrp(label="OCIO Display", attribute=f"{g}.ocioDisplay",
+                            annotation="Leave blank for the OCIO config's default display.")
+        cmds.attrControlGrp(label="OCIO View", attribute=f"{g}.ocioView",
+                            annotation="Leave blank for the display's default view.")
         cmds.setParent("..")
         cmds.setParent("..")
 
@@ -1735,7 +1738,8 @@ def _build_tab_color_denoise() -> None:
         cmds.frameLayout(label="Camera, Motion Blur & Depth of Field", collapsable=True, collapse=False, marginWidth=8, marginHeight=6)
         cmds.columnLayout(adjustableColumn=True, rowSpacing=5)
         cmds.attrControlGrp(label="Enable Motion Blur (2-Step)", attribute=f"{g}.enableMotionBlur")
-        cmds.attrFieldSliderGrp(label="Shutter Length (0.5 = 180 deg)", attribute=f"{g}.motionBlurShutter", min=0.05, max=1.0)
+        cmds.attrFieldSliderGrp(label="Shutter Length", attribute=f"{g}.motionBlurShutter", min=0.05, max=1.0,
+                                annotation=SETTING_TOOLTIPS["motion_blur_shutter"])
         cmds.attrEnumOptionMenuGrp(label="Shutter Position", attribute=f"{g}.motionBlurPosition")
         cmds.attrControlGrp(label="Enable Camera DOF", attribute=f"{g}.enableDof")
         cmds.setParent("..")
@@ -1829,7 +1833,9 @@ def _build_tab_aovs_video() -> None:
         cmds.frameLayout(label="Video Encoding & Output Path (FFmpeg)", collapsable=True, collapse=False, marginWidth=8, marginHeight=6)
         cmds.columnLayout(adjustableColumn=True, rowSpacing=5)
         cmds.attrEnumOptionMenuGrp(label="Video Format", attribute=f"{g}.videoFormat")
-        cmds.attrFieldSliderGrp(label="Video CRF (10=High, 28=Small)", attribute=f"{g}.videoCrf", min=10, max=35)
+        cmds.attrFieldSliderGrp(label="Video CRF", attribute=f"{g}.videoCrf", min=10, max=35,
+                                annotation="Constant rate factor: lower is higher quality and larger files "
+                                           "(10 = high quality, 28 = small files).")
         cmds.attrEnumOptionMenuGrp(label="Encoding Preset", attribute=f"{g}.videoPreset")
         cmds.attrFieldSliderGrp(label="Video FPS", attribute=f"{g}.videoFps", min=1, max=120)
         cmds.attrControlGrp(label="Skip Existing Frames (Resume)", attribute=f"{g}.resumeSkipExisting")
@@ -3134,14 +3140,14 @@ def install_menu() -> str | None:
     cmds.menuItem(label="Playblast (Moldavite)...", parent=menu, command=playblast_ui)
     cmds.menuItem(parent=menu, optionBox=True, command=show_playblast_options)
     cmds.menuItem(label="Open Frame Buffer Pro", parent=menu, command=lambda *_: show_render_view())
-    cmds.menuItem(label="Environment & Sun...", parent=menu, command=lambda *_: show_environment_controls())
+    cmds.menuItem(label="Environment && Sun...", parent=menu, command=lambda *_: show_environment_controls())
     cmds.menuItem(label="Studio Light Manager...", parent=menu, command=lambda *_: show_light_manager())
     cmds.menuItem(label="Live Light Mixer...", parent=menu, command=lambda *_: show_light_mixer())
-    cmds.menuItem(label="Studio Material & Light Library...", parent=menu, command=lambda *_: show_studio_library())
+    cmds.menuItem(label="Studio Material && Light Library...", parent=menu, command=lambda *_: show_studio_library())
     cmds.menuItem(label="Quick Render Settings (Moldavite)...", parent=menu, command=lambda *_: show_render_settings_panel())
     cmds.menuItem(label="Render Settings (Maya Tabs)...", parent=menu, command=lambda *_: open_render_settings())
     cmds.menuItem(divider=True, parent=menu)
-    cmds.menuItem(label="Create Physical Sky & Sun Rig", parent=menu, command=lambda *_: create_physical_sky_sun())
+    cmds.menuItem(label="Create Physical Sky && Sun Rig", parent=menu, command=lambda *_: create_physical_sky_sun())
     cmds.menuItem(label="Create HDRI Skydome (EnvLight)...", parent=menu, command=lambda *_: create_hdri_skydome())
     cmds.menuItem(label="Create Gobo Spotlight (Window Blinds)", parent=menu, command=lambda *_: create_gobo_spotlight("window_blinds"))
     cmds.menuItem(label="Create Gobo Spotlight (Forest Leaves)", parent=menu, command=lambda *_: create_gobo_spotlight("forest_leaves"))
@@ -3161,7 +3167,7 @@ def install_menu() -> str | None:
     cmds.menuItem(label="Create OpenVDB Volume...", parent=menu, command=lambda *_: create_vdb_volume())
     cmds.menuItem(label="Create Shadow Catcher Ground", parent=menu, command=lambda *_: create_shadow_catcher())
     cmds.menuItem(divider=True, parent=menu)
-    cmds.menuItem(label="Scene Doctor & Optimizer...", parent=menu, command=lambda *_: show_scene_doctor())
+    cmds.menuItem(label="Scene Doctor && Optimizer...", parent=menu, command=lambda *_: show_scene_doctor())
     cmds.menuItem(label="Save Render Preset (.json)...", parent=menu, command=lambda *_: save_settings_preset())
     cmds.menuItem(label="Load Render Preset (.json)...", parent=menu, command=lambda *_: load_settings_preset())
     cmds.menuItem(label="Clear Baked Texture Cache", parent=menu, command=lambda *_: clear_baked_cache())
@@ -3172,7 +3178,7 @@ def install_menu() -> str | None:
     cmds.menuItem(label="Live Viewport -> Viewport 2.0", parent=menu, command=lambda *_: activate_viewport(""))
     cmds.menuItem(divider=True, parent=menu)
     cmds.menuItem(label="Convert Maya File Textures to .tx", parent=menu, command=lambda *_: prepare_maya_file_textures())
-    cmds.menuItem(label="Submit Animation & Video to Background Queue", parent=menu, command=lambda *_: render_sequence_from_settings(background=True))
+    cmds.menuItem(label="Submit Animation && Video to Background Queue", parent=menu, command=lambda *_: render_sequence_from_settings(background=True))
     cmds.menuItem(label="Background Render Queue Monitor...", parent=menu, command=lambda *_: show_queue_monitor())
     cmds.menuItem(label="Render All Render Layers", parent=menu, command=lambda *_: render_all_render_layers())
     cmds.menuItem(label="Batch Render All Cameras", parent=menu, command=lambda *_: render_all_cameras_batch())

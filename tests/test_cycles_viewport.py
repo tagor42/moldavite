@@ -943,6 +943,44 @@ class MetalFXDeformAnalyzeTests(unittest.TestCase):
         self.assertFalse(self.analyze.evaluate_metalfxdeform_checks(crashed)["post_stop_orbit_no_crash"])
 
 
+class RenderSettingsLayoutAnalyzeTests(unittest.TestCase):
+    """The GUI gate's rslayout step: clipped labels or rows past their frame fail the pass."""
+
+    def setUp(self):
+        tests_dir = str(PROJECT / "tests")
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        import analyze_cycles_viewport as analyze
+
+        self.analyze = analyze
+
+    def run_main(self, results: dict) -> int:
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "results.json").write_text(json.dumps(results))
+            with mock.patch("sys.stdout"):
+                return self.analyze.main([tmp])
+
+    def test_clean_layout_passes(self):
+        self.assertEqual(self.run_main({
+            "ran": ["rslayout"], "errors": [],
+            "rslayout": {"Moldavite": {"clipped": [], "overflow": []}},
+            "rslayout_checks": {"rslayout_window": True, "rslayout_moldavite_labels_fit": True,
+                                "rslayout_moldavite_rows_inside": True},
+        }), 0)
+
+    def test_clipped_label_fails(self):
+        self.assertEqual(self.run_main({
+            "ran": ["rslayout"], "errors": [],
+            "rslayout": {"Moldavite": {"clipped": [{"text": "Cycles Time Limit (seconds)", "need": 170,
+                                                 "have": 145}], "overflow": []}},
+            "rslayout_checks": {"rslayout_window": True, "rslayout_moldavite_labels_fit": False,
+                                "rslayout_moldavite_rows_inside": True},
+        }), 1)
+
+    def test_step_without_checks_fails(self):
+        self.assertEqual(self.run_main({"ran": ["rslayout"], "errors": []}), 1)
+
+
 class ViewportNavAnalyzeTests(unittest.TestCase):
     def setUp(self):
         tests_dir = str(PROJECT / "tests")

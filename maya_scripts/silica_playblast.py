@@ -1568,7 +1568,7 @@ def show_options(*_args, cmds=None):
         cmds.checkBox(denoise_chk, e=True, enable=not mfx)
 
     cmds.optionMenuGrp(preset_menu, e=True, changeCommand=_on_preset_change)
-    hud_chk = cmds.checkBox(label="Show HUD (frame number & camera name)", value=bool(saved["show_hud"]))
+    hud_chk = cmds.checkBox(label="Show HUD (frame number && camera name)", value=bool(saved["show_hud"]))
     sound_chk = cmds.checkBox(label="Include timeline sound", value=bool(saved["include_sound"]))
     frames_chk = cmds.checkBox(label="Also save PNG frames", value=bool(saved["save_frames"]))
 

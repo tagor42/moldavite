@@ -31,11 +31,11 @@ out=${1:?usage: run-cycles-viewport-gui.zsh OUT_DIR}
 # parked in -[NSAnimation _runBlocking] (32 after 90 s idle); a ~14 min pass filled GCD's
 # user-interactive pool (71) and the next VP2 texture upload deadlocked the main thread
 # (glgProcessPixelsWithProcessor -> _dispatch_group_wait). SILICA_VP_SINGLE=1: one process per mode.
-single="mtoa:wiring,look,lights,dome,camera,curves,objects,motion,open,displaced,latency:1 nomtoa:look,lights,dome,camera,curves,objects,motion,open,displaced,griddepth:0"
+single="mtoa:wiring,rslayout,look,lights,dome,camera,curves,objects,motion,open,displaced,latency:1 nomtoa:look,lights,dome,camera,curves,objects,motion,open,displaced,griddepth:0"
 # Measured 25 Nov 2026 (two processes per mode): every Maya starts with 34 parked threads; look, lights,
 # camera and curves add ~28 (ending at 61-62), the other steps ~10. Three processes per mode keep each
 # well under the ~70 where the pool ran out.
-split="mtoa1:wiring,look:1 mtoa2:lights,camera,curves:1 mtoa3:objects,motion,open,displaced,latency,dome:1 nomtoa1:look,griddepth:0 nomtoa2:lights,camera,curves:0 nomtoa3:objects,motion,open,displaced,dome:0"
+split="mtoa1:wiring,rslayout,look:1 mtoa2:lights,camera,curves:1 mtoa3:objects,motion,open,displaced,latency,dome:1 nomtoa1:look,griddepth:0 nomtoa2:lights,camera,curves:0 nomtoa3:objects,motion,open,displaced,dome:0"
 [[ "${SILICA_VP_SINGLE:-0}" == 1 ]] && default_passes=$single || default_passes=$split
 passes=(${=SILICA_VP_PASSES:-$default_passes})
 limit=${SILICA_VP_LIMIT:-1500}

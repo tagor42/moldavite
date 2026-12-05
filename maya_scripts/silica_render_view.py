@@ -1092,7 +1092,8 @@ class SilicaFrameBuffer(QtWidgets.QMainWindow):
         gcv.addWidget(self._tone_curve)
         layers_v.addWidget(grp_curve)
 
-        grp_color = QtWidgets.QGroupBox("Exposure & Color Grading")
+        # Qt takes a single "&" in a group box title as a mnemonic and does not draw it.
+        grp_color = QtWidgets.QGroupBox("Exposure && Color Grading")
         gc_v = QtWidgets.QVBoxLayout(grp_color)
         gc_v.setSpacing(5)
         lut_row = QtWidgets.QHBoxLayout()
@@ -1126,7 +1127,7 @@ class SilicaFrameBuffer(QtWidgets.QMainWindow):
         self._lut_str_slider, self._lut_str_lbl = _slider_row(gc_v, "LUT Strength", 0, 100, 100, "100%", self._on_postfx_changed)
         layers_v.addWidget(grp_color)
 
-        grp_detail = QtWidgets.QGroupBox("Detail & Crispness")
+        grp_detail = QtWidgets.QGroupBox("Detail && Crispness")
         gd_v = QtWidgets.QVBoxLayout(grp_detail)
         gd_v.setSpacing(5)
         self._sharpen_slider, self._sharpen_lbl = _slider_row(gd_v, "Sharpen", 0, 100, 0, "0%", self._on_postfx_changed)
@@ -1140,7 +1141,7 @@ class SilicaFrameBuffer(QtWidgets.QMainWindow):
         self._fog_end_slider, self._fog_end_lbl = _slider_row(gf_v, "Fog End", 50, 5000, 1500, "1500", self._on_postfx_changed)
         layers_v.addWidget(grp_fog)
 
-        grp_lens = QtWidgets.QGroupBox("Lens Effects (Glare & Vignette)")
+        grp_lens = QtWidgets.QGroupBox("Lens Effects (Glare && Vignette)")
         gl_v = QtWidgets.QVBoxLayout(grp_lens)
         gl_v.setSpacing(5)
         glare_row = QtWidgets.QHBoxLayout()

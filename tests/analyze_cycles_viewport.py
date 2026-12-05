@@ -1044,6 +1044,7 @@ def summarise(folder: Path) -> dict:
                ("scene" in results or "scene" in (results.get("ran") or [])) else None,
                "icons": results.get("icons", {}), "icons_env": results.get("icons_env"),
                "icons_checks": results.get("icons_checks"),
+               "rslayout": results.get("rslayout"), "rslayout_checks": results.get("rslayout_checks"),
                "displaced_checks": results.get("displaced_checks"), "displaced_look": results.get("displaced_look"),
                "displaced_textured_look": results.get("displaced_textured_look"),
                "displaced_texture_while_hidden_look": results.get("displaced_texture_while_hidden_look"),
@@ -1072,13 +1073,17 @@ def main(argv: list[str]) -> int:
                   **(s["curve_checks"] or {}), **(s["object_checks"] or {}), **(s["motion_checks"] or {}),
                   **(s["texrefresh_checks"] or {}), **(s["metalfx_checks"] or {}),
                   **(s["metalfxdeform_checks"] or {}),
-                  **(s["open_checks"] or {}), **(s["displaced_checks"] or {})}
+                  **(s["open_checks"] or {}), **(s["displaced_checks"] or {}),
+                  **(s["rslayout_checks"] or {})}
         failed |= bool(s["errors"]) or any(v is False or v is None for v in checks.values())
         # viewport_nav's optional R0 metrics report None when they were not measured: only False fails.
         failed |= any(v is False for v in (s["viewport_nav_checks"] or {}).values())
         if "displaced" in (s.get("ran") or []) and not s["displaced_checks"]:
             failed = True  # the step ran but left no checks (it stopped early)
             print("  displaced: no checks recorded")
+        if "rslayout" in (s.get("ran") or []) and not s["rslayout_checks"]:
+            failed = True
+            print("  rslayout: no checks recorded")
         if "texrefresh" in (s.get("ran") or []) and not s["texrefresh_checks"]:
             failed = True
             print("  texrefresh: no checks recorded")
@@ -1099,6 +1104,11 @@ def main(argv: list[str]) -> int:
             print("  module lists HdCyclesPlugin:", s["module_has_cycles"])
             for k, v in s["wiring"].items():
                 print(f"  wiring {k}: {v}")
+        for k, v in (s["rslayout_checks"] or {}).items():
+            print(f"  {k}: {v}")
+        for tab, found in (s["rslayout"] or {}).items():
+            for item in found["clipped"] + found["overflow"]:
+                print(f"  rslayout {tab}: {item}")
         for k, v in (s["look_checks"] or {}).items():
             print(f"  look {k}: {v}")
         for k, v in (s["motion_checks"] or {}).items():
