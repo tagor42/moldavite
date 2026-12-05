@@ -23,6 +23,7 @@ Internal names keep the `silica` prefix (Python modules `silica_*.py`, Maya node
 - `spike/cycles/` - build script and patches for Cycles (hdCycles viewport patch, final-frame
   driver patch) and for OpenImageIO.
 - `spike/mayahydra/` - build script and patch for Autodesk's MayaHydra (notes there are mostly in Turkish).
+- `package-release.py`, `packaging/` - stages, checks and archives a binary release (see below) and holds its `install.zsh`, `uninstall.zsh` and `INSTALL.md`.
 - `tests/` - unit tests (pure Python, no Maya needed) and Maya/GUI test harnesses.
 - `licenses/`, `THIRD_PARTY_NOTICES.md`, `NOTICE`, `LICENSE` - Apache-2.0 plus third-party notices.
 
@@ -75,6 +76,41 @@ Restart Maya; Moldavite then loads with Maya (renderer entry and a Moldavite men
 `zsh launch-maya-silica.zsh` starts Maya with the same environment without installing anything.
 `CYCLES_DEVICE=METAL` is written to the module; edit that line for CPU rendering.
 
+## Binary releases
+
+Testers do not have to build anything. A release is one archive,
+`Moldavite-<version>-maya2027.3-macos-arm64.tar.gz`, with a `.sha256` file next to it:
+
+1. Download and unpack it anywhere, and keep the unpacked folder where it is.
+2. Run `zsh install.zsh` from inside the folder (no `sudo`; add `--mayahydra` for the optional patched
+   MayaHydra). It checks your Maya and MayaUSD, removes the macOS quarantine attribute from that folder
+   only (browser downloads are quarantined and macOS would refuse to load the unsigned libraries),
+   links MayaUSD's USD libraries and Maya's Frameworks into the folder's `cycles/` and writes
+   `Moldavite.mod`. Then restart Maya. `zsh uninstall.zsh` removes the module file again; move the folder to the
+   Trash yourself.
+3. Requirements: a Mac with Apple silicon, Maya 2027.3 with its MayaUSD 0.38.0 (the script stops when
+   the USD version differs from the one the release was built for). Maya, Arnold and MayaUSD are not included.
+   Experimental software; see Known limits. `INSTALL.md` in the archive says the same.
+
+To build a release (maintainers): build Cycles (`spike/cycles/build-cycles-maya.zsh`), the optional MetalFX
+upscaler (`build-metalfx-upscale.zsh`) and, if wanted, MayaHydra (`spike/mayahydra/build-mayahydra.zsh`),
+(set `CFLAGS` and `CXXFLAGS` to `-ffile-prefix-map=<work folder>=/moldavite-build` when building,
+so the source paths compiled into the binaries do not name your home folder), then
+
+    python3 package-release.py ~/Moldavite-1.0-maya2027.3-macos-arm64 \
+        --cycles-dir ~/silica-build/cycles --mayahydra-dir ~/silica-build/mayahydra/install \
+        --version 1.0 --archive ~/Moldavite-1.0-maya2027.3-macos-arm64.tar.gz \
+        --forbid ~/forbidden-strings.txt
+
+The tool copies the plug-in, the Cycles install and the MayaHydra install into a new folder, rewrites the
+Mach-O load commands to relative paths (the MayaHydra install keeps its absolute MayaUSD and Maya paths on
+purpose), re-signs them ad hoc, gathers the licence files, writes `Moldavite/release-manifest.json`, then
+verifies the result (no developer paths, valid signatures, no HEIF/AVIF codec code in OpenImageIO, plugInfo
+USD version, manifest file list). `--forbid FILE` names a text file, kept outside the repository, with one
+substring per line that must not occur in any staged file, text or binary; the tool reports file and string
+and fails otherwise. `--no-mayahydra` stages a release without MayaHydra. `python3 package-release.py --verify DIR`
+re-checks a stage. The `.tar.gz` always unpacks to a folder named `Moldavite-<version>-maya2027.3-macos-arm64`.
+
 ## Run the tests
 
     python3 -m unittest discover -s tests -p "test_*.py"
@@ -97,7 +133,7 @@ are not runnable without your own assets. `tests/gui_cycles_viewport.py` with
 - The MayaHydra patch is a fork-level change to Autodesk's code and has to be rebuilt for each
   MayaUSD/MayaHydra version.
 - Some comments, notes and UI strings are in Turkish; the plug-in UI is bilingual.
-- No packaged installer is provided in this repository; build from source.
+- Binary releases are experimental and ad-hoc signed (not notarized); they are built for one MayaUSD/USD version (see Binary releases).
 
 ## License
 
