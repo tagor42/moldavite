@@ -1,0 +1,29 @@
+Moldavite
+Copyright 2026 The Moldavite Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Moldavite renders Autodesk Maya scenes, and the Maya viewport, with Cycles.
+
+Third-party software that Moldavite patches
+----------------------------------------
+The files spike/cycles/hdcycles-viewport.patch and spike/cycles/cycles-final-driver.patch modify
+Cycles, the render engine of the Blender Foundation (https://github.com/blender/cycles,
+Apache License 2.0, Copyright Blender Foundation and Cycles contributors). The file
+spike/mayahydra/mayahydra-silica.patch modifies MayaHydra, Autodesk's Hydra viewport for Maya
+(https://github.com/Autodesk/maya-hydra, Apache License 2.0, Copyright Autodesk, Inc.). The
+patches are applied by the build scripts to a checkout of those projects; the original copyright,
+licence and attribution notices of both projects stay in place in the patched source trees and
+must be kept in any binary or source redistribution of the patched builds.
+
+spike/cycles/oiio-patches/ holds patches to OpenImageIO (Apache License 2.0 as of the version
+patched; see the headers of each patch file). The remaining third-party components that a built
+Moldavite contains or links, with their licences and copyright notices, are listed in
+THIRD_PARTY_NOTICES.md; the licence texts are in licenses/third-party/.
+
+Not included
+------------
+Moldavite does not contain or distribute Autodesk Maya, Arnold / MtoA (Arnold for Maya) or MayaUSD.
+Those are separate products with their own licences, which you must obtain from Autodesk. Moldavite
+only reads Maya scenes, loads into a Maya installation you already have, and (for the build
+scripts) reads the MayaUSD and Maya development files installed on your machine.

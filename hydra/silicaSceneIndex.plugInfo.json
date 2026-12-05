@@ -1,0 +1,21 @@
+{
+    "Plugins": [
+        {
+            "Info": {
+                "Types": {
+                    "SilicaSceneIndexPlugin": {
+                        "bases": ["HdSceneIndexPlugin"],
+                        "loadWithRenderer": "Cycles",
+                        "priority": 0,
+                        "displayName": "Moldavite scene index for Cycles"
+                    }
+                }
+            },
+            "LibraryPath": "../silicaSceneIndex.dylib",
+            "Name": "silicaSceneIndex",
+            "ResourcePath": "resources",
+            "Root": "..",
+            "Type": "library"
+        }
+    ]
+}

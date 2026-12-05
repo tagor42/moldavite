@@ -1,0 +1,4326 @@
+diff --git a/src/app/CMakeLists.txt b/src/app/CMakeLists.txt
+index a04fd60..06ac0b1 100644
+--- a/src/app/CMakeLists.txt
++++ b/src/app/CMakeLists.txt
+@@ -144,6 +144,13 @@ if(WITH_CYCLES_STANDALONE)
+     COMMAND ${app_install_dir}/$<TARGET_FILE_NAME:cycles> --version)
+ endif()
+ 
++# Silica-Maya final-frame driver: USD stage -> Cycles -> one EXR per pass.
++if(WITH_CYCLES_STANDALONE AND WITH_USD)
++  add_executable(silica-cycles-render silica_cycles_render.cpp ${INC} ${INC_SYS})
++  target_link_libraries(silica-cycles-render PRIVATE ${LIB})
++  install(TARGETS silica-cycles-render DESTINATION ${app_install_dir})
++endif()
++
+ if(WITH_CYCLES_PRECOMPUTE)
+   set(SRC
+     cycles_precompute.cpp
+diff --git a/src/hydra/material.cpp b/src/hydra/material.cpp
+index ad5dcb8..0cecdbc 100644
+--- a/src/hydra/material.cpp
++++ b/src/hydra/material.cpp
+@@ -7,11 +7,16 @@
+ #include "hydra/node_util.h"
+ #include "hydra/session.h"
+ #include "hydra/util.h"
++#include "integrator/denoiser_metalfx_math.h"
++#include "scene/geometry.h"
++#include "scene/mesh.h"
+ #include "scene/scene.h"
+ #include "scene/shader.h"
+ #include "scene/shader_graph.h"
+ #include "scene/shader_nodes.h"
+ 
++#include <algorithm>
++
+ #include <pxr/imaging/hd/material.h>
+ #include <pxr/imaging/hd/materialConnectionSchema.h>
+ #include <pxr/imaging/hd/materialNetworkSchema.h>
+@@ -227,6 +232,33 @@ static void AddInstanceIdAOV(ShaderGraph *graph)
+   graph->connect(instanceIdNode->output("Fac"), aovNode->input("Value"));
+ }
+ 
++static void AddDeformDeltaAOV(ShaderGraph *graph, const HdCyclesSession *session)
++{
++  /* MetalFX approach A (a viewport session with the "cycles:viewport_deform_aov" setting on, see
++   * SessionParams::deform_aov_enabled; never a final-frame session): read the per-vertex
++   * object-space deformation delta primvar "silica_dP" (P_prev - P_curr), transform it to world
++   * space, and emit it to a colour AOV pass for the MetalFX pack kernel. */
++  if (!session->DeformAovEnabled()) {
++    return;
++  }
++
++  const ustring deformAov(kMetalFXDeformAOVName);
++
++  AttributeNode *attrNode = graph->create_node<AttributeNode>();
++  attrNode->set_attribute(deformAov);
++
++  VectorTransformNode *xformNode = graph->create_node<VectorTransformNode>();
++  xformNode->set_transform_type(NODE_VECTOR_TRANSFORM_TYPE_VECTOR);
++  xformNode->set_convert_from(NODE_VECTOR_TRANSFORM_CONVERT_SPACE_OBJECT);
++  xformNode->set_convert_to(NODE_VECTOR_TRANSFORM_CONVERT_SPACE_WORLD);
++
++  OutputAOVNode *aovNode = graph->create_node<OutputAOVNode>();
++  aovNode->set_name(deformAov);
++
++  graph->connect(attrNode->output("Vector"), xformNode->input("Vector"));
++  graph->connect(xformNode->output("Vector"), aovNode->input("Color"));
++}
++
+ HdCyclesMaterial::HdCyclesMaterial(const SdfPath &sprimId) : HdMaterial(sprimId) {}
+ 
+ HdCyclesMaterial::~HdCyclesMaterial() = default;
+@@ -236,6 +268,87 @@ HdDirtyBits HdCyclesMaterial::GetInitialDirtyBitsMask() const
+   return DirtyBits::DirtyResource | DirtyBits::DirtyParams;
+ }
+ 
++/* Silica: how a material's displacement applies (Cycles' Material > Displacement setting, which
++ * USD has no input for). The Silica Maya plugin writes "silica:displacement_method" ("bump",
++ * "true" or "both") on the node feeding the displacement terminal; without it Cycles' default
++ * (bump) stays. */
++static DisplacementMethod GetDisplacementMethod(HdMaterialNetworkSchema network)
++{
++  HdMaterialConnectionContainerSchema terminals = network.GetTerminals();
++  for (const TfToken &terminalName : terminals.GetNames()) {
++    if (terminalName != HdMaterialTerminalTokens->displacement &&
++        terminalName != CyclesMaterialTokens->cyclesDisplacement)
++    {
++      continue;
++    }
++    HdMaterialConnectionSchema termSchema = terminals.Get(terminalName);
++    if (!termSchema.GetUpstreamNodePath()) {
++      continue;
++    }
++    HdMaterialNodeSchema nodeSchema = network.GetNodes().Get(
++        termSchema.GetUpstreamNodePath()->GetTypedValue(0.0f));
++    HdMaterialNodeParameterSchema param = nodeSchema.GetParameters().Get(
++        TfToken("silica:displacement_method"));
++    HdSampledDataSourceHandle valueDs = param ? param.GetValue() : nullptr;
++    if (!valueDs) {
++      continue;
++    }
++    const VtValue value = valueDs->GetValue(0.0f);
++    std::string method;
++    if (value.IsHolding<std::string>()) {
++      method = value.UncheckedGet<std::string>();
++    }
++    else if (value.IsHolding<TfToken>()) {
++      method = value.UncheckedGet<TfToken>().GetString();
++    }
++    if (method == "true") {
++      return DISPLACE_TRUE;
++    }
++    if (method == "both") {
++      return DISPLACE_BOTH;
++    }
++    return DISPLACE_BUMP;
++  }
++  return DISPLACE_BUMP;
++}
++
++static int GetVolumeInterpolationMethod(HdMaterialNetworkSchema network)
++{
++  HdMaterialConnectionContainerSchema terminals = network.GetTerminals();
++  for (const TfToken &terminalName : terminals.GetNames()) {
++    if (terminalName != HdMaterialTerminalTokens->volume &&
++        terminalName != CyclesMaterialTokens->cyclesVolume)
++    {
++      continue;
++    }
++    HdMaterialConnectionSchema termSchema = terminals.Get(terminalName);
++    if (!termSchema.GetUpstreamNodePath()) {
++      continue;
++    }
++    HdMaterialNodeSchema nodeSchema = network.GetNodes().Get(
++        termSchema.GetUpstreamNodePath()->GetTypedValue(0.0f));
++    HdMaterialNodeParameterSchema param = nodeSchema.GetParameters().Get(
++        TfToken("silica:volume_interpolation"));
++    HdSampledDataSourceHandle valueDs = param ? param.GetValue() : nullptr;
++    if (!valueDs) {
++      continue;
++    }
++    const VtValue value = valueDs->GetValue(0.0f);
++    std::string method;
++    if (value.IsHolding<std::string>()) {
++      method = value.UncheckedGet<std::string>();
++    }
++    else if (value.IsHolding<TfToken>()) {
++      method = value.UncheckedGet<TfToken>().GetString();
++    }
++    if (method == "cubic") {
++      return VOLUME_INTERPOLATION_CUBIC;
++    }
++    return VOLUME_INTERPOLATION_LINEAR;
++  }
++  return VOLUME_INTERPOLATION_LINEAR;
++}
++
+ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
+                             HdRenderParam *renderParam,
+                             HdDirtyBits *dirtyBits)
+@@ -263,8 +376,72 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
+     const SceneLock lock(renderParam);
+ 
+     if (network && !_nodes.empty() && !dirtyResource) {
++      /* Silica: UpdateParameters edits the graph in place, so set_graph's displacement hash
++       * comparison never runs and a changed value feeding the displacement (scale, midlevel, a
++       * texture) would leave the meshes displaced as before. Compare the hash around the edit and
++       * dice the subdivided meshes using this shader again: they are rebuilt from their cage. A
++       * mesh without subdivision is left as it is: Cycles would displace its already displaced
++       * vertices again (geometry.cpp: "we may accumulate displacement if the vertices do not also
++       * change"); its host must send the vertices again. */
++      ShaderGraph *graph = _shader->graph.get();
++      const bool pending = _shader->need_update_displacement;
++      bool displacementChanged = false;
++      string savedHash, hashBefore;
++      if (graph) {
++        savedHash = graph->displacement_hash;
++        graph->compute_displacement_hash();
++        hashBefore = graph->displacement_hash;
++      }
+       UpdateParameters(network);
++      const DisplacementMethod method = GetDisplacementMethod(network);
++      _shader->set_displacement_method(method);
++      const int volumeInterp = GetVolumeInterpolationMethod(network);
++      if (_shader->get_volume_interpolation_method() != volumeInterp) {
++        _shader->set_volume_interpolation_method(volumeInterp);
++      }
++      if (graph) {
++        graph->compute_displacement_hash();
++        const bool changed = graph->displacement_hash != hashBefore;
++        displacementChanged = changed;
++        /* Keep set_graph's own comparison as it was (its hash is of the unfinalized graph); after
++         * a changed displacement, none: the next rebuild displaces again rather than comparing
++         * with a hash of values the meshes no longer have. */
++        graph->displacement_hash = changed ? string() : savedHash;
++        if (changed && method != DISPLACE_BUMP) {
++          bool tagged = false;
++          for (Geometry *geom : lock.scene->geometry) {
++            if (!geom->is_mesh()) {
++              continue;
++            }
++            Mesh *mesh = static_cast<Mesh *>(geom);
++            const array<Node *> &used = mesh->get_used_shaders();
++            if (mesh->get_subdivision_type() == Mesh::SUBDIVISION_NONE ||
++                std::find(used.begin(), used.end(), _shader) == used.end())
++            {
++              continue;
++            }
++            mesh->tag_position_modified();
++            mesh->tag_subd_dicing_rate_modified();
++            mesh->tag_subd_max_level_modified();
++            mesh->tag_subd_objecttoworld_modified();
++            tagged = true;
++          }
++          if (tagged) {
++            lock.scene->geometry_manager->tag_update(lock.scene,
++                                                     GeometryManager::GEOMETRY_MODIFIED);
++          }
++        }
++      }
++      const bool sameMethod = graph && !_shader->displacement_method_is_modified();
+       _shader->tag_update(lock.scene);
++      if (sameMethod && !pending) {
++        /* Silica: Shader::tag_update marks every socket modified, so it always reads the
++         * displacement method as changed and has every mesh of a true-displacement shader
++         * displaced again: a colour edit re-diced them. With the method unchanged, the meshes to
++         * displace again are the subdivided ones tagged above (a changed displacement), or none. */
++        _shader->need_update_displacement = false;
++      }
++      (void)displacementChanged;
+     }
+     else {
+       unique_ptr<ShaderGraph> graph;
+@@ -286,13 +463,38 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
+       }
+ 
+       AddInstanceIdAOV(graph.get());
++      AddDeformDeltaAOV(graph.get(), static_cast<const HdCyclesSession *>(renderParam));
+ 
+       if (!_shader) {
+         _shader = lock.scene->create_node<Shader>();
++        /* Name the shader after the material prim, so Cryptomatte material IDs and manifests
++         * carry the USD material path (otherwise every material hashes the empty name). */
++        _shader->name = ustring(GetId().GetString());
+       }
+ 
++      /* The method before the graph: set_graph keeps the graph's displacement hash only for a
++       * non-bump method, and a later rebuild compares against it (an empty hash from a first
++       * set_graph under the default bump made the next edit, any edit, displace the meshes again). */
++      /* Silica: as in the branch above, a rebuilt network whose displacement is the same (method
++       * and graph hash, kept by set_graph for a non-bump method) does not displace the meshes
++       * again, unless a displacement update is still pending. */
++      const bool existed = _shader->graph != nullptr;
++      const bool pending = _shader->need_update_displacement;
++      const DisplacementMethod oldMethod = _shader->get_displacement_method();
++      const string oldHash = existed ? _shader->graph->displacement_hash : string();
++      _shader->set_displacement_method(network ? GetDisplacementMethod(network) : DISPLACE_BUMP);
++      const int volumeInterp = network ? GetVolumeInterpolationMethod(network) :
++                                         VOLUME_INTERPOLATION_LINEAR;
++      if (_shader->get_volume_interpolation_method() != volumeInterp) {
++        _shader->set_volume_interpolation_method(volumeInterp);
++      }
+       _shader->set_graph(std::move(graph));
++      const bool sameDisplacement = existed && oldMethod == _shader->get_displacement_method() &&
++                                    !oldHash.empty() && _shader->graph->displacement_hash == oldHash;
+       _shader->tag_update(lock.scene);
++      if (sameDisplacement && !pending) {
++        _shader->need_update_displacement = false;
++      }
+     }
+   }
+ 
+@@ -304,6 +506,9 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
+                                         const SdfPath &nodePath)
+ {
+   for (const TfToken &paramName : params.GetNames()) {
++    if (TfStringStartsWith(paramName.GetString(), "silica:")) {
++      continue; /* Silica's own settings, such as silica:displacement_method (read in Sync) */
++    }
+     auto valueDs = params.Get(paramName).GetValue();
+     if (!valueDs) {
+       continue;
+diff --git a/src/hydra/mesh.cpp b/src/hydra/mesh.cpp
+index 30c3143..679da40 100644
+--- a/src/hydra/mesh.cpp
++++ b/src/hydra/mesh.cpp
+@@ -6,9 +6,20 @@
+ #include "hydra/mesh.h"
+ #include "hydra/geometry.inl"
+ #include "hydra/util.h"
++#include "integrator/denoiser_metalfx_math.h"
+ #include "scene/mesh.h"
++#include "session/session.h"
++#include "util/time.h"
+ 
++#ifdef WITH_OPENSUBDIV
++#  include "subd/osd.h"
++#  include <opensubdiv/far/topologyDescriptor.h>
++#endif
++
++#include <pxr/base/gf/range3d.h>
+ #include <pxr/base/gf/vec2f.h>
++#include <pxr/base/gf/vec3f.h>
++#include <pxr/base/gf/vec4f.h>
+ #include <pxr/imaging/hd/geomSubsetSchema.h>
+ #include <pxr/imaging/hd/legacyDisplayStyleSchema.h>
+ #include <pxr/imaging/hd/materialBindingSchema.h>
+@@ -18,8 +29,28 @@
+ #include <pxr/imaging/hd/sceneIndex.h>
+ #include <pxr/imaging/hd/subdivisionTagsSchema.h>
+ 
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <unordered_map>
++
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
++struct HdCyclesMesh::UniformCage {
++#ifdef WITH_OPENSUBDIV
++  struct FVarChannelData {
++    int channel = -1;
++    HdType valueType = HdTypeInvalid;
++    VtValue mergedBaseValues;
++  };
++
++  std::unique_ptr<OpenSubdiv::Far::TopologyRefiner> refiner;
++  std::vector<int> triBaseFace;
++  bool leftHanded = false;
++  std::unordered_map<TfToken, FVarChannelData, TfToken::HashFunctor> fvarChannels;
++#endif
++};
++
+ namespace {
+ 
+ void RemoveUVTangents(AttributeSet &attributes, const ustring &name)
+@@ -140,6 +171,416 @@ VtValue ComputeTriangulatedFaceVaryingPrimvar(VtValue value,
+   return VtValue();
+ }
+ 
++bool ConvertCreaseSharpness(const float sharpness, float &weight)
++{
++  if (std::isnan(sharpness)) {
++    return false;
++  }
++  if (sharpness <= 0.0f) {
++    weight = 0.0f;
++  }
++  else if (sharpness >= 10.0f) {
++    weight = 1.0f;
++  }
++  else {
++    weight = sharpness * 0.1f;
++  }
++  return true;
++}
++
++PxOsdSubdivTags ReadSubdivTags(const HdMeshSchema &meshSchema)
++{
++  const HdSubdivisionTagsSchema subdivSchema = meshSchema.GetSubdivisionTags();
++  PxOsdSubdivTags subdivTags;
++  if (auto ds = subdivSchema.GetInterpolateBoundary()) {
++    subdivTags.SetVertexInterpolationRule(ds->GetTypedValue(0.0f));
++  }
++  if (auto ds = subdivSchema.GetFaceVaryingLinearInterpolation()) {
++    subdivTags.SetFaceVaryingInterpolationRule(ds->GetTypedValue(0.0f));
++  }
++  if (auto ds = subdivSchema.GetTriangleSubdivisionRule()) {
++    subdivTags.SetTriangleSubdivision(ds->GetTypedValue(0.0f));
++  }
++  if (auto ds = subdivSchema.GetCornerIndices()) {
++    subdivTags.SetCornerIndices(ds->GetTypedValue(0.0f));
++  }
++  if (auto ds = subdivSchema.GetCornerSharpnesses()) {
++    subdivTags.SetCornerWeights(ds->GetTypedValue(0.0f));
++  }
++  if (auto ds = subdivSchema.GetCreaseIndices()) {
++    subdivTags.SetCreaseIndices(ds->GetTypedValue(0.0f));
++  }
++  if (auto ds = subdivSchema.GetCreaseLengths()) {
++    subdivTags.SetCreaseLengths(ds->GetTypedValue(0.0f));
++  }
++  if (auto ds = subdivSchema.GetCreaseSharpnesses()) {
++    subdivTags.SetCreaseWeights(ds->GetTypedValue(0.0f));
++  }
++  return subdivTags;
++}
++
++#ifdef WITH_OPENSUBDIV
++
++OpenSubdiv::Sdc::Options BuildUniformSdcOptions(const PxOsdSubdivTags &tags)
++{
++  using Options = OpenSubdiv::Sdc::Options;
++  Options opts;
++  opts.SetVtxBoundaryInterpolation(Options::VTX_BOUNDARY_EDGE_AND_CORNER);
++  opts.SetFVarLinearInterpolation(Options::FVAR_LINEAR_CORNERS_PLUS1);
++
++  const TfToken vtxRule = tags.GetVertexInterpolationRule();
++  if (vtxRule == PxOsdOpenSubdivTokens->none) {
++    opts.SetVtxBoundaryInterpolation(Options::VTX_BOUNDARY_NONE);
++  }
++  else if (vtxRule == PxOsdOpenSubdivTokens->edgeOnly) {
++    opts.SetVtxBoundaryInterpolation(Options::VTX_BOUNDARY_EDGE_ONLY);
++  }
++  else if (vtxRule == PxOsdOpenSubdivTokens->edgeAndCorner) {
++    opts.SetVtxBoundaryInterpolation(Options::VTX_BOUNDARY_EDGE_AND_CORNER);
++  }
++
++  const TfToken fvarRule = tags.GetFaceVaryingInterpolationRule();
++  if (fvarRule == PxOsdOpenSubdivTokens->none) {
++    opts.SetFVarLinearInterpolation(Options::FVAR_LINEAR_NONE);
++  }
++  else if (fvarRule == PxOsdOpenSubdivTokens->cornersOnly) {
++    opts.SetFVarLinearInterpolation(Options::FVAR_LINEAR_CORNERS_ONLY);
++  }
++  else if (fvarRule == PxOsdOpenSubdivTokens->cornersPlus1) {
++    opts.SetFVarLinearInterpolation(Options::FVAR_LINEAR_CORNERS_PLUS1);
++  }
++  else if (fvarRule == PxOsdOpenSubdivTokens->cornersPlus2) {
++    opts.SetFVarLinearInterpolation(Options::FVAR_LINEAR_CORNERS_PLUS2);
++  }
++  else if (fvarRule == PxOsdOpenSubdivTokens->boundaries) {
++    opts.SetFVarLinearInterpolation(Options::FVAR_LINEAR_BOUNDARIES);
++  }
++  else if (fvarRule == PxOsdOpenSubdivTokens->all) {
++    opts.SetFVarLinearInterpolation(Options::FVAR_LINEAR_ALL);
++  }
++
++  const TfToken triRule = tags.GetTriangleSubdivision();
++  if (triRule == PxOsdOpenSubdivTokens->catmullClark) {
++    opts.SetTriangleSubdivision(Options::TRI_SUB_CATMARK);
++  }
++  else if (triRule == PxOsdOpenSubdivTokens->smooth) {
++    opts.SetTriangleSubdivision(Options::TRI_SUB_SMOOTH);
++  }
++
++  return opts;
++}
++
++/* Merge identical face-varying corner values per base vertex (same algorithm as subd/osd.cpp)
++ * so OpenSubdiv sees continuous UV interiors instead of treating every edge as a seam. */
++template<typename T>
++bool MergeFVarValues(const int numBaseVerts,
++                     const VtIntArray &faceVertexCounts,
++                     const VtIntArray &faceVertexIndices,
++                     const VtArray<T> &cornerValues,
++                     VtArray<T> &mergedValues,
++                     std::vector<OpenSubdiv::Far::Index> &mergedFaceCorners)
++{
++  const size_t numCorners = faceVertexIndices.size();
++  if (numBaseVerts <= 0 || cornerValues.size() < numCorners) {
++    return false;
++  }
++
++  mergedValues.resize(static_cast<size_t>(numBaseVerts));
++  mergedFaceCorners.clear();
++  mergedFaceCorners.reserve(numCorners);
++
++  constexpr int kUninitialized = 0;
++  constexpr int kEnd = -1;
++  std::vector<int> mergedNext(static_cast<size_t>(numBaseVerts), kUninitialized);
++
++  size_t cornerIdx = 0;
++  for (const int count : faceVertexCounts) {
++    for (int c = 0; c < count; ++c, ++cornerIdx) {
++      int v = faceVertexIndices[cornerIdx];
++      if (v < 0 || v >= numBaseVerts) {
++        return false;
++      }
++      const T &val = cornerValues[cornerIdx];
++      if (mergedNext[v] == kUninitialized) {
++        mergedValues[v] = val;
++        mergedNext[v] = kEnd;
++        mergedFaceCorners.push_back(v);
++      }
++      else {
++        int vPrev = v;
++        for (; v != kEnd; vPrev = v, v = mergedNext[v]) {
++          if (mergedValues[v] == val) {
++            mergedFaceCorners.push_back(v);
++            break;
++          }
++        }
++        if (v == kEnd) {
++          const int next = static_cast<int>(mergedNext.size());
++          mergedValues.push_back(val);
++          mergedNext.push_back(kEnd);
++          mergedNext[vPrev] = next;
++          mergedFaceCorners.push_back(next);
++        }
++      }
++    }
++  }
++  return true;
++}
++
++bool MergeFVarPrimvar(const VtValue &value,
++                      const HdType valueType,
++                      const int numBaseVerts,
++                      const VtIntArray &faceVertexCounts,
++                      const VtIntArray &faceVertexIndices,
++                      VtValue &mergedValuesOut,
++                      std::vector<OpenSubdiv::Far::Index> &mergedFaceCorners)
++{
++  switch (valueType) {
++    case HdTypeFloat: {
++      VtFloatArray merged;
++      if (!value.IsHolding<VtFloatArray>() ||
++          !MergeFVarValues(numBaseVerts,
++                           faceVertexCounts,
++                           faceVertexIndices,
++                           value.UncheckedGet<VtFloatArray>(),
++                           merged,
++                           mergedFaceCorners))
++      {
++        return false;
++      }
++      mergedValuesOut = VtValue(std::move(merged));
++      return true;
++    }
++    case HdTypeFloatVec2: {
++      VtVec2fArray merged;
++      if (!value.IsHolding<VtVec2fArray>() ||
++          !MergeFVarValues(numBaseVerts,
++                           faceVertexCounts,
++                           faceVertexIndices,
++                           value.UncheckedGet<VtVec2fArray>(),
++                           merged,
++                           mergedFaceCorners))
++      {
++        return false;
++      }
++      mergedValuesOut = VtValue(std::move(merged));
++      return true;
++    }
++    case HdTypeFloatVec3: {
++      VtVec3fArray merged;
++      if (!value.IsHolding<VtVec3fArray>() ||
++          !MergeFVarValues(numBaseVerts,
++                           faceVertexCounts,
++                           faceVertexIndices,
++                           value.UncheckedGet<VtVec3fArray>(),
++                           merged,
++                           mergedFaceCorners))
++      {
++        return false;
++      }
++      mergedValuesOut = VtValue(std::move(merged));
++      return true;
++    }
++    case HdTypeFloatVec4: {
++      VtVec4fArray merged;
++      if (!value.IsHolding<VtVec4fArray>() ||
++          !MergeFVarValues(numBaseVerts,
++                           faceVertexCounts,
++                           faceVertexIndices,
++                           value.UncheckedGet<VtVec4fArray>(),
++                           merged,
++                           mergedFaceCorners))
++      {
++        return false;
++      }
++      mergedValuesOut = VtValue(std::move(merged));
++      return true;
++    }
++    default:
++      return false;
++  }
++}
++
++template<typename T>
++void RefineVertexDataToPtr(const OpenSubdiv::Far::TopologyRefiner &refiner,
++                           const T *baseData,
++                           const size_t numBaseVerts,
++                           const bool varying,
++                           T *dstOut)
++{
++  std::vector<ccl::OsdValue<T>> src(numBaseVerts);
++  for (size_t i = 0; i < numBaseVerts; ++i) {
++    src[i].value = baseData[i];
++  }
++  std::vector<ccl::OsdValue<T>> dst;
++  OpenSubdiv::Far::PrimvarRefiner primvarRefiner(refiner);
++  const int maxLevel = refiner.GetMaxLevel();
++  for (int level = 1; level <= maxLevel; ++level) {
++    dst.resize(static_cast<size_t>(refiner.GetLevel(level).GetNumVertices()));
++    if (varying) {
++      primvarRefiner.InterpolateVarying(level, src, dst);
++    }
++    else {
++      primvarRefiner.Interpolate(level, src, dst);
++    }
++    src.swap(dst);
++  }
++  for (size_t i = 0; i < src.size(); ++i) {
++    dstOut[i] = src[i].value;
++  }
++}
++
++template<typename T>
++VtValue RefineVertexArray(const OpenSubdiv::Far::TopologyRefiner &refiner,
++                          const VtValue &value,
++                          const bool varying)
++{
++  const size_t numBaseVerts = static_cast<size_t>(refiner.GetLevel(0).GetNumVertices());
++  if (!value.IsHolding<VtArray<T>>() || value.UncheckedGet<VtArray<T>>().size() < numBaseVerts) {
++    return VtValue();
++  }
++  const auto &input = value.UncheckedGet<VtArray<T>>();
++  const size_t numRefinedVerts = static_cast<size_t>(
++      refiner.GetLevel(refiner.GetMaxLevel()).GetNumVertices());
++  VtArray<T> output(numRefinedVerts);
++  RefineVertexDataToPtr(refiner, input.data(), numBaseVerts, varying, output.data());
++  return VtValue(std::move(output));
++}
++
++VtValue ComputeUniformCageVertexPrimvar(const VtValue &value,
++                                        const HdType valueType,
++                                        const OpenSubdiv::Far::TopologyRefiner &refiner,
++                                        const bool varying)
++{
++  switch (valueType) {
++    case HdTypeFloat:
++      return RefineVertexArray<float>(refiner, value, varying);
++    case HdTypeFloatVec2:
++      return RefineVertexArray<GfVec2f>(refiner, value, varying);
++    case HdTypeFloatVec3:
++      return RefineVertexArray<GfVec3f>(refiner, value, varying);
++    case HdTypeFloatVec4:
++      return RefineVertexArray<GfVec4f>(refiner, value, varying);
++    default:
++      TF_RUNTIME_ERROR("Unsupported attribute type %d", static_cast<int>(valueType));
++      return VtValue();
++  }
++}
++
++template<typename T>
++VtValue RefineFVarArray(const OpenSubdiv::Far::TopologyRefiner &refiner,
++                        const int channel,
++                        const VtValue &mergedBaseValues,
++                        const bool leftHanded,
++                        const size_t numTriangles)
++{
++  if (!mergedBaseValues.IsHolding<VtArray<T>>()) {
++    return VtValue();
++  }
++  const auto &base = mergedBaseValues.UncheckedGet<VtArray<T>>();
++  std::vector<ccl::OsdValue<T>> src(base.size());
++  for (size_t i = 0; i < base.size(); ++i) {
++    src[i].value = base[i];
++  }
++  std::vector<ccl::OsdValue<T>> dst;
++  OpenSubdiv::Far::PrimvarRefiner primvarRefiner(refiner);
++  const int maxLevel = refiner.GetMaxLevel();
++  for (int level = 1; level <= maxLevel; ++level) {
++    dst.resize(static_cast<size_t>(refiner.GetLevel(level).GetNumFVarValues(channel)));
++    primvarRefiner.InterpolateFaceVarying(level, src, dst, channel);
++    src.swap(dst);
++  }
++
++  const OpenSubdiv::Far::TopologyLevel &lastLevel = refiner.GetLevel(maxLevel);
++  VtArray<T> outCorners;
++  outCorners.reserve(numTriangles * 3);
++  const int numFaces = lastLevel.GetNumFaces();
++  for (int f = 0; f < numFaces; ++f) {
++    if (lastLevel.IsFaceHole(f)) {
++      continue;
++    }
++    const OpenSubdiv::Far::ConstIndexArray fvar = lastLevel.GetFaceFVarValues(f, channel);
++    const int n = fvar.size();
++    for (int j = 1; j < n - 1; ++j) {
++      if (leftHanded) {
++        outCorners.push_back(src[fvar[0]].value);
++        outCorners.push_back(src[fvar[j + 1]].value);
++        outCorners.push_back(src[fvar[j]].value);
++      }
++      else {
++        outCorners.push_back(src[fvar[0]].value);
++        outCorners.push_back(src[fvar[j]].value);
++        outCorners.push_back(src[fvar[j + 1]].value);
++      }
++    }
++  }
++  return VtValue(std::move(outCorners));
++}
++
++VtValue ComputeUniformCageFVarPrimvar(const OpenSubdiv::Far::TopologyRefiner &refiner,
++                                      const int channel,
++                                      const HdType valueType,
++                                      const VtValue &mergedBaseValues,
++                                      const bool leftHanded,
++                                      const size_t numTriangles)
++{
++  switch (valueType) {
++    case HdTypeFloat:
++      return RefineFVarArray<float>(refiner, channel, mergedBaseValues, leftHanded, numTriangles);
++    case HdTypeFloatVec2:
++      return RefineFVarArray<GfVec2f>(
++          refiner, channel, mergedBaseValues, leftHanded, numTriangles);
++    case HdTypeFloatVec3:
++      return RefineFVarArray<GfVec3f>(
++          refiner, channel, mergedBaseValues, leftHanded, numTriangles);
++    case HdTypeFloatVec4:
++      return RefineFVarArray<GfVec4f>(
++          refiner, channel, mergedBaseValues, leftHanded, numTriangles);
++    default:
++      TF_RUNTIME_ERROR("Unsupported attribute type %d", static_cast<int>(valueType));
++      return VtValue();
++  }
++}
++
++template<typename T>
++VtValue ExpandUniformByBaseFace(const VtValue &value, const std::vector<int> &triBaseFace)
++{
++  if (!value.IsHolding<VtArray<T>>()) {
++    return VtValue();
++  }
++  const auto &input = value.UncheckedGet<VtArray<T>>();
++  VtArray<T> output;
++  output.reserve(triBaseFace.size());
++  for (const int baseFace : triBaseFace) {
++    if (baseFace < 0 || static_cast<size_t>(baseFace) >= input.size()) {
++      return VtValue();
++    }
++    output.push_back(input[baseFace]);
++  }
++  return VtValue(std::move(output));
++}
++
++VtValue ComputeUniformCageUniformPrimvar(const VtValue &value,
++                                         const HdType valueType,
++                                         const std::vector<int> &triBaseFace)
++{
++  switch (valueType) {
++    case HdTypeFloat:
++      return ExpandUniformByBaseFace<float>(value, triBaseFace);
++    case HdTypeFloatVec2:
++      return ExpandUniformByBaseFace<GfVec2f>(value, triBaseFace);
++    case HdTypeFloatVec3:
++      return ExpandUniformByBaseFace<GfVec3f>(value, triBaseFace);
++    case HdTypeFloatVec4:
++      return ExpandUniformByBaseFace<GfVec4f>(value, triBaseFace);
++    default:
++      TF_RUNTIME_ERROR("Unsupported attribute type %d", static_cast<int>(valueType));
++      return VtValue();
++  }
++}
++
++#endif  // WITH_OPENSUBDIV
++
+ }  // namespace
+ 
+ Transform convert_transform(const GfMatrix4d &matrix)
+@@ -195,49 +636,113 @@ HdDirtyBits HdCyclesMesh::_PropagateDirtyBits(HdDirtyBits bits) const
+             HdChangeTracker::DirtyPrimvar;
+   }
+ 
++  if (bits & HdChangeTracker::DirtyNormals) {
++    /* Tangents follow the normals, and PopulatePrimvars tags an attribute-only edit (a mesh
++     * whose hard edges were softened in place keeps its points). */
++    bits |= HdChangeTracker::DirtyPrimvar;
++  }
++
+   return bits;
+ }
+ 
+ void HdCyclesMesh::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyBits, bool &rebuild)
+ {
++  /* The sync log and its timers belong to the deform AOV, so a viewport session with it on only. */
++  const auto *const hdSession = static_cast<const HdCyclesSession *>(
++      sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam());
++  const bool logSync = hdSession && hdSession->DeformAovEnabled();
++  const double tStart = logSync ? time_dt() : 0.0;
++
+   /* Rebuild subdivision and displacement from the authored geometry when primvars change.
+    * Decided here, under the scene lock, because displacement depends on shader state. */
+-  if ((dirtyBits & HdChangeTracker::DirtyPrimvar) &&
+-      (_geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE || _geom->has_true_displacement()))
+-  {
++  const bool forcedRebuild = (dirtyBits & HdChangeTracker::DirtyPrimvar) &&
++                             (_geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE ||
++                              _uniformCage != nullptr || _geom->has_true_displacement());
++  if (forcedRebuild) {
+     dirtyBits |= HdChangeTracker::DirtyTopology | HdChangeTracker::DirtyPoints |
+                  HdChangeTracker::DirtyNormals;
+   }
+ 
++  double tTopoMs = 0.0;
+   if (HdChangeTracker::IsTopologyDirty(dirtyBits, GetId())) {
++    const double t0 = logSync ? time_dt() : 0.0;
+     PopulateTopology(sceneDelegate);
++    if (logSync) {
++      tTopoMs = (time_dt() - t0) * 1000.0;
++    }
+   }
+ 
+-  if (dirtyBits & HdChangeTracker::DirtyPoints) {
++  double tPtsMs = 0.0;
++  if (dirtyBits & (HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyPrimvar)) {
++    const double t0 = logSync ? time_dt() : 0.0;
+     PopulatePoints(sceneDelegate);
++    if (logSync) {
++      tPtsMs = (time_dt() - t0) * 1000.0;
++    }
+   }
+ 
+   // Must happen after topology update, so that normals attribute size can be calculated
++  double tNrmMs = 0.0;
+   if (dirtyBits & HdChangeTracker::DirtyNormals) {
++    const double t0 = logSync ? time_dt() : 0.0;
+     PopulateNormals(sceneDelegate);
++    if (logSync) {
++      tNrmMs = (time_dt() - t0) * 1000.0;
++    }
+   }
+ 
+   // Must happen after topology update, so that appropriate attribute set can be selected
++  double tPrimvarMs = 0.0;
+   if (dirtyBits & HdChangeTracker::DirtyPrimvar) {
+-    PopulatePrimvars(sceneDelegate);
++    const double t0 = logSync ? time_dt() : 0.0;
++    const bool pointsDirty = (dirtyBits & HdChangeTracker::DirtyPoints) != 0;
++    PopulatePrimvars(sceneDelegate, pointsDirty);
++    if (logSync) {
++      tPrimvarMs = (time_dt() - t0) * 1000.0;
++    }
+   }
+ 
+   rebuild = (_geom->triangles_is_modified()) || (_geom->subd_start_corner_is_modified()) ||
+             (_geom->subd_num_corners_is_modified()) || (_geom->subd_shader_is_modified()) ||
+             (_geom->subd_smooth_is_modified()) || (_geom->subd_ptex_offset_is_modified()) ||
+-            (_geom->subd_face_corners_is_modified());
++            (_geom->subd_face_corners_is_modified()) || (_geom->subd_hole_faces_is_modified()) ||
++            (_geom->subd_creases_edge_is_modified()) ||
++            (_geom->subd_creases_weight_is_modified()) ||
++            (_geom->subd_vert_creases_is_modified()) ||
++            (_geom->subd_vert_creases_weight_is_modified()) ||
++            (_geom->subdivision_boundary_interpolation_is_modified()) ||
++            (_geom->subdivision_fvar_interpolation_is_modified()) ||
++            (_geom->subd_sharpen_valence2_corners_is_modified());
++
++  if (logSync) {
++    const double totalMs = (time_dt() - tStart) * 1000.0;
++    std::fprintf(stderr,
++                 "[silica_deform_aov] mesh=%s sync_ms=%.3f topo_ms=%.3f pts_ms=%.3f nrm_ms=%.3f "
++                 "primvar_ms=%.3f forced_rebuild=%d subdiv=%d uniform_cage=%d true_disp=%d "
++                 "rebuild=%d\n",
++                 GetId().GetText(),
++                 totalMs,
++                 tTopoMs,
++                 tPtsMs,
++                 tNrmMs,
++                 tPrimvarMs,
++                 forcedRebuild ? 1 : 0,
++                 _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE ? 1 : 0,
++                 _uniformCage != nullptr ? 1 : 0,
++                 _geom->has_true_displacement() ? 1 : 0,
++                 rebuild ? 1 : 0);
++  }
+ }
+ 
+ void HdCyclesMesh::PopulatePoints(HdSceneDelegate *sceneDelegate)
+ {
+   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
+   const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
+-  const VtValue value = ReadPrimvar(primvars, HdTokens->points);
++  /* Silica: keep the shutter's middle points for the render and sample the endpoints for
++   * deformation motion. */
++  const auto *const session = static_cast<const HdCyclesSession *>(
++      sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam());
++  const VtValue value = ReadPrimvar(primvars, HdTokens->points, session->CenterTime());
+ 
+   if (!value.IsHolding<VtVec3fArray>()) {
+     TF_WARN("Invalid points data for %s", GetId().GetText());
+@@ -245,25 +750,115 @@ void HdCyclesMesh::PopulatePoints(HdSceneDelegate *sceneDelegate)
+   }
+ 
+   const auto &points = value.UncheckedGet<VtVec3fArray>();
++  const size_t numPoints = static_cast<size_t>(_topology.GetNumPoints());
+ 
+-  TF_VERIFY(points.size() >= static_cast<size_t>(_topology.GetNumPoints()));
++  TF_VERIFY(points.size() >= numPoints);
++
++  constexpr int steps = HdCyclesSession::kMotionSteps;
++  std::vector<VtVec3fArray> stepPoints(steps);
++  bool deforms = false;
++  bool incompatibleSamples = false;
++  if (session->SampleMotion()) {
++    for (int step = 0; step < steps; ++step) {
++      if (step == steps / 2) {
++        continue;
++      }
++      const VtValue stepValue = ReadPrimvar(primvars, HdTokens->points, session->MotionTime(step));
++      if (!stepValue.IsHolding<VtVec3fArray>() ||
++          stepValue.UncheckedGet<VtVec3fArray>().size() != points.size())
++      {
++        deforms = false; /* No deformation motion when the endpoint points are missing. */
++        incompatibleSamples = true;
++        break;
++      }
++      stepPoints[step] = stepValue.UncheckedGet<VtVec3fArray>();
++      if (session->UseMotionPass() && stepPoints[step].size() != points.size()) {
++        deforms = false; /* The motion pass needs matching vertices across frames. */
++        break;
++      }
++      deforms = deforms || !std::equal(points.begin(), points.begin() + numPoints,
++                                       stepPoints[step].begin());
++    }
++  }
++  if (!deforms) {
++    deforms = VelocityMotionPoints(primvars, session, points, stepPoints, incompatibleSamples);
++  }
+ 
+   const bool subdivision = _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
+   AttributeSet &attributes = (subdivision) ? _geom->subd_attributes : _geom->attributes;
++  _geom->set_motion_steps(deforms ? steps : 0);
++  /* The motion pass reads the stored positions while the BVH uses the center triangles. */
++  _geom->set_use_motion_blur(deforms && !session->UseMotionPass());
+   Attribute *attr_P = attributes.add(ATTR_STD_POSITION);
++  if (deforms) {
++    attr_P->add_motion(_geom);
++  }
++  else {
++    attr_P->remove_motion();
++  }
+   packed_float3 *verts = attr_P->data_for_write<packed_float3>();
+ 
+-  std::copy_n(
+-      reinterpret_cast<const packed_float3 *>(points.data()), _topology.GetNumPoints(), verts);
++#ifdef WITH_OPENSUBDIV
++  if (_uniformCage && _uniformCage->refiner) {
++    const OpenSubdiv::Far::TopologyRefiner &refiner = *_uniformCage->refiner;
++    const size_t numRefinedVerts = static_cast<size_t>(
++        refiner.GetLevel(refiner.GetMaxLevel()).GetNumVertices());
++    TF_VERIFY(attr_P->size == numRefinedVerts);
++    RefineVertexDataToPtr(
++        refiner, reinterpret_cast<const packed_float3 *>(points.data()), numPoints, false, verts);
++    if (deforms) {
++      for (int step = 0; step < steps; ++step) {
++        if (step != steps / 2) {
++          RefineVertexDataToPtr(
++              refiner,
++              reinterpret_cast<const packed_float3 *>(stepPoints[step].data()),
++              numPoints,
++              false,
++              attr_P->data_for_write<packed_float3>(attr_P->time_step_to_attr_step(step, steps)));
++        }
++      }
++    }
++    /* Clear cached smooth vertex normals so Cycles recomputes them after a points-only update. */
++    _geom->attributes.remove(ATTR_STD_VERTEX_NORMAL);
++    _geom->attributes.remove(ATTR_STD_CORNER_NORMAL);
++  }
++  else
++#endif
++  {
++    std::copy_n(reinterpret_cast<const packed_float3 *>(points.data()), numPoints, verts);
++    if (deforms) {
++      for (int step = 0; step < steps; ++step) {
++        if (step != steps / 2) {
++          std::copy_n(
++              reinterpret_cast<const packed_float3 *>(stepPoints[step].data()),
++              numPoints,
++              attr_P->data_for_write<packed_float3>(attr_P->time_step_to_attr_step(step, steps)));
++        }
++      }
++    }
++  }
+   _geom->tag_position_modified();
++
++  if (subdivision && _subdivisionFromPrimvar) {
++    /* Uniform: an object space dicing rate far below the mesh size makes every edge reach the
++     * max level's 2^level segments; relative to the size so the edge factors stay in range. */
++    GfRange3d bounds;
++    for (int i = 0; i < _topology.GetNumPoints(); ++i) {
++      bounds.UnionWith(GfVec3d(points[i]));
++    }
++    const double size = bounds.IsEmpty() ? 0.0 : bounds.GetSize().GetLength();
++    _geom->set_subd_dicing_rate(
++        float(std::max(size, 1e-6) * 1e-4 / double(1 << _topology.GetRefineLevel())));
++  }
+ }
+ 
+ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
+ {
+   _geom->attributes.remove(ATTR_STD_VERTEX_NORMAL);
++  _geom->attributes.remove(ATTR_STD_CORNER_NORMAL);
+ 
+-  // Authored normals should only exist on triangle meshes
+-  if (_geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE) {
++  // Authored normals should only exist on unrefined triangle meshes
++  if (_geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE || _uniformCage != nullptr) {
+     return;
+   }
+ 
+@@ -273,7 +868,12 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
+   if (interpolation == HdInterpolationCount) {
+     return;  // Ignore missing normals
+   }
+-  const VtValue value = ReadPrimvar(primvars, HdTokens->normals);
++  const VtValue value = ReadPrimvar(
++      primvars,
++      HdTokens->normals,
++      static_cast<const HdCyclesSession *>(
++          sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam())
++          ->CenterTime());
+ 
+   if (!value.IsHolding<VtVec3fArray>()) {
+     TF_WARN("Invalid normals data for %s", GetId().GetText());
+@@ -283,7 +883,10 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
+   const auto &normals = value.UncheckedGet<VtVec3fArray>();
+ 
+   if (interpolation == HdInterpolationConstant) {
+-    TF_VERIFY(normals.size() == 1);
++    if (normals.empty()) {
++      TF_WARN("Empty constant normals for %s", GetId().GetText());
++      return;
++    }
+ 
+     const GfVec3f constantNormal = normals[0];
+ 
+@@ -293,13 +896,20 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
+       N[i] = packed_normal(make_float3(constantNormal[0], constantNormal[1], constantNormal[2]));
+     }
+   }
+-  else if (interpolation == HdInterpolationUniform) {
+-    TF_VERIFY(normals.size() == static_cast<size_t>(_topology.GetNumFaces()));
+-    /* Nothing to do, face normals are computed on demand in the kernel. */
+-  }
+   else if (interpolation == HdInterpolationVertex || interpolation == HdInterpolationVarying) {
+-    TF_VERIFY(normals.size() == static_cast<size_t>(_topology.GetNumPoints()) &&
+-              static_cast<size_t>(_topology.GetNumPoints()) == _geom->num_verts());
++    /* Silica: TF_VERIFY does not stop the copy below, which read past a shorter array and crashed
++     * the live viewport (MayaHydra render item whose normal buffer count differed from its points,
++     * a production character rig, 30 Nov 2026). Without authored normals Cycles computes smooth ones. */
++    if (normals.size() != static_cast<size_t>(_topology.GetNumPoints()) ||
++        static_cast<size_t>(_topology.GetNumPoints()) != _geom->num_verts())
++    {
++      TF_WARN("Ignoring %zu vertex normals for %s with %d points and %zu mesh vertices",
++              normals.size(),
++              GetId().GetText(),
++              _topology.GetNumPoints(),
++              _geom->num_verts());
++      return;
++    }
+ 
+     packed_normal *const N =
+         _geom->attributes.add(ATTR_STD_VERTEX_NORMAL)->data_for_write<packed_normal>();
+@@ -307,25 +917,86 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
+       N[i] = packed_normal(make_float3(normals[i][0], normals[i][1], normals[i][2]));
+     }
+   }
+-  else if (interpolation == HdInterpolationFaceVarying) {
+-    TF_VERIFY(normals.size() == static_cast<size_t>(_topology.GetNumFaceVaryings()));
++  else if (interpolation == HdInterpolationUniform || interpolation == HdInterpolationFaceVarying) {
++    /* Per triangle corner, as Cycles corner normals: uniform normals are flat faces (the kernel's
++     * face normal would only be used without the smooth flag, which is on for every triangle);
++     * face-varying ones are per face corner, as hard edges are written (MayaUSD with
++     * subdivisionScheme none). */
++    const size_t corners = _geom->num_triangles() * 3;
++    auto cornerNormals = [&](const VtValue &stepValue, VtVec3fArray &out) -> bool {
++      if (!stepValue.IsHolding<VtVec3fArray>()) {
++        return false;
++      }
++      if (interpolation == HdInterpolationUniform) {
++        if (stepValue.GetArraySize() != static_cast<size_t>(_topology.GetNumFaces())) {
++          return false;
++        }
++        const VtValue triangulated = ComputeTriangulatedUniformPrimvar(
++            stepValue, HdTypeFloatVec3, _primitiveParams);
++        if (triangulated.IsEmpty() || triangulated.GetArraySize() != _geom->num_triangles()) {
++          return false;
++        }
++        const auto &faceNormals = triangulated.UncheckedGet<VtVec3fArray>();
++        out.resize(corners);
++        for (size_t i = 0; i < faceNormals.size(); ++i) {
++          out[i * 3 + 0] = out[i * 3 + 1] = out[i * 3 + 2] = faceNormals[i];
++        }
++        return true;
++      }
++      if (stepValue.GetArraySize() != static_cast<size_t>(_topology.GetNumFaceVaryings())) {
++        return false;
++      }
++      const VtValue triangulated = ComputeTriangulatedFaceVaryingPrimvar(
++          stepValue, HdTypeFloatVec3, _util);
++      if (triangulated.IsEmpty() || triangulated.GetArraySize() != corners) {
++        return false;
++      }
++      out = triangulated.UncheckedGet<VtVec3fArray>();
++      return true;
++    };
++    auto write = [](packed_normal *N, const VtVec3fArray &values) {
++      for (size_t i = 0; i < values.size(); ++i) {
++        N[i] = packed_normal(make_float3(values[i][0], values[i][1], values[i][2]));
++      }
++    };
+ 
+-    // TODO: Cycles has no per-corner normals, so ignore until supported.
+-#if 0
+-    if (!_util.ComputeTriangulatedFaceVaryingPrimvar(
+-            normals.data(), normals.size(), HdTypeFloatVec3, &value))
+-    {
++    VtVec3fArray center;
++    if (!TF_VERIFY(cornerNormals(value, center))) {
+       return;
+     }
+-
+-    const auto &normalsTriangulated = value.UncheckedGet<VtVec3fArray>();
+-#endif
++    Attribute *const attr_cN = _geom->attributes.add(ATTR_STD_CORNER_NORMAL);
++    write(attr_cN->data_for_write<packed_normal>(), center);
++
++    /* Silica: a deforming mesh (PopulatePoints gave it motion steps) needs its corner normals at
++     * every step too, else Cycles drops them and the hard edges go smooth (Mesh::
++     * add_vertex_normals). The step's own normals, or the center's when they cannot be read. */
++    const int steps = int(_geom->get_motion_steps());
++    if (_geom->get_use_motion_blur() && steps > 1) {
++      const auto *const session = static_cast<const HdCyclesSession *>(
++          sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam());
++      attr_cN->add_motion(_geom);
++      for (int step = 0; step < steps; ++step) {
++        if (step == steps / 2) {
++          continue;
++        }
++        VtVec3fArray stepNormals;
++        if (!cornerNormals(ReadPrimvar(primvars, HdTokens->normals, session->MotionTime(step)),
++                           stepNormals))
++        {
++          stepNormals = center;
++        }
++        write(attr_cN->data_for_write<packed_normal>(attr_cN->time_step_to_attr_step(step, steps)),
++              stepNormals);
++      }
++    }
+   }
+ }
+ 
+-void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
++void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate, const bool pointsDirty)
+ {
+   Scene *const scene = (Scene *)_geom->get_owner();
++  const ustring deformAovName(kMetalFXDeformAOVName);
++  bool wroteFreshDeformDelta = false;
+ 
+   const bool subdivision = _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
+   AttributeSet &attributes = subdivision ? _geom->subd_attributes : _geom->attributes;
+@@ -415,45 +1086,143 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
+         HdInterpolation primvarInterpolation = interpolation.first;
+         AttributeElement element = interpolation.second;
+ 
+-        /* Expand UVs to corners for Cycles tangent generation. Do this before
+-         * triangulation so the face-varying conversion handles polygons. */
+-        if (std == ATTR_STD_UV) {
+-          value = ComputeFaceVaryingUVPrimvar(value, primvarInterpolation, _topology);
+-          if (value.IsEmpty()) {
+-            TF_WARN("Invalid UV data for %s: %s", GetId().GetText(), primvarName.GetText());
+-            continue;
++#ifdef WITH_OPENSUBDIV
++        if (_uniformCage && _uniformCage->refiner) {
++          const size_t numTriangles = _geom->num_triangles();
++          if (primvarInterpolation == HdInterpolationFaceVarying) {
++            const auto it = _uniformCage->fvarChannels.find(primvarName);
++            if (it == _uniformCage->fvarChannels.end()) {
++              TF_WARN("Invalid face-varying data for %s: %s",
++                      GetId().GetText(),
++                      primvarName.GetText());
++              continue;
++            }
++            value = ComputeUniformCageFVarPrimvar(*_uniformCage->refiner,
++                                                  it->second.channel,
++                                                  it->second.valueType,
++                                                  it->second.mergedBaseValues,
++                                                  _uniformCage->leftHanded,
++                                                  numTriangles);
++            if (value.IsEmpty() || !TF_VERIFY(value.GetArraySize() == numTriangles * 3)) {
++              continue;
++            }
+           }
+-          primvarInterpolation = HdInterpolationFaceVarying;
+-          element = ATTR_ELEMENT_CORNER;
+-        }
+-
+-        if (!subdivision) {
+-          // Adjust attributes for polygons that were triangulated
+-          if (primvarInterpolation == HdInterpolationUniform) {
+-            value = ComputeTriangulatedUniformPrimvar(value, valueType, _primitiveParams);
++          else if (primvarInterpolation == HdInterpolationVertex ||
++                   primvarInterpolation == HdInterpolationVarying)
++          {
++            value = ComputeUniformCageVertexPrimvar(
++                value,
++                valueType,
++                *_uniformCage->refiner,
++                primvarInterpolation == HdInterpolationVarying);
+             if (value.IsEmpty()) {
+               continue;
+             }
++            if (std == ATTR_STD_UV) {
++              const auto &vertUVs = value.UncheckedGet<VtVec2fArray>();
++              const array<int> &tris = _geom->get_triangles();
++              VtVec2fArray cornerUVs;
++              cornerUVs.reserve(tris.size());
++              for (size_t i = 0; i < tris.size(); ++i) {
++                cornerUVs.push_back(vertUVs[tris[i]]);
++              }
++              value = VtValue(std::move(cornerUVs));
++              element = ATTR_ELEMENT_CORNER;
++            }
++          }
++          else if (primvarInterpolation == HdInterpolationUniform) {
++            value = ComputeUniformCageUniformPrimvar(value, valueType, _uniformCage->triBaseFace);
++            if (value.IsEmpty()) {
++              continue;
++            }
++            if (std == ATTR_STD_UV) {
++              const auto &triUVs = value.UncheckedGet<VtVec2fArray>();
++              VtVec2fArray cornerUVs;
++              cornerUVs.reserve(triUVs.size() * 3);
++              for (const GfVec2f &uv : triUVs) {
++                cornerUVs.push_back(uv);
++                cornerUVs.push_back(uv);
++                cornerUVs.push_back(uv);
++              }
++              value = VtValue(std::move(cornerUVs));
++              element = ATTR_ELEMENT_CORNER;
++            }
++          }
++          else if (primvarInterpolation == HdInterpolationConstant && std == ATTR_STD_UV) {
++            if (!value.IsHolding<VtVec2fArray>() || value.UncheckedGet<VtVec2fArray>().empty()) {
++              continue;
++            }
++            const GfVec2f uv = value.UncheckedGet<VtVec2fArray>()[0];
++            value = VtValue(VtVec2fArray(numTriangles * 3, uv));
++            element = ATTR_ELEMENT_CORNER;
+           }
+-          else if (primvarInterpolation == HdInterpolationFaceVarying) {
+-            value = ComputeTriangulatedFaceVaryingPrimvar(value, valueType, _util);
+-            if (value.IsEmpty() || !TF_VERIFY(value.GetArraySize() == _geom->num_triangles() * 3))
+-            {
++        }
++        else
++#endif
++        {
++          /* Expand UVs to corners for Cycles tangent generation. Do this before
++           * triangulation so the face-varying conversion handles polygons. */
++          if (std == ATTR_STD_UV) {
++            value = ComputeFaceVaryingUVPrimvar(value, primvarInterpolation, _topology);
++            if (value.IsEmpty()) {
++              TF_WARN("Invalid UV data for %s: %s", GetId().GetText(), primvarName.GetText());
+               continue;
+             }
++            primvarInterpolation = HdInterpolationFaceVarying;
++            element = ATTR_ELEMENT_CORNER;
++          }
++
++          if (!subdivision) {
++            // Adjust attributes for polygons that were triangulated
++            if (primvarInterpolation == HdInterpolationUniform) {
++              value = ComputeTriangulatedUniformPrimvar(value, valueType, _primitiveParams);
++              if (value.IsEmpty()) {
++                continue;
++              }
++            }
++            else if (primvarInterpolation == HdInterpolationFaceVarying) {
++              value = ComputeTriangulatedFaceVaryingPrimvar(value, valueType, _util);
++              if (value.IsEmpty() || !TF_VERIFY(value.GetArraySize() == _geom->num_triangles() * 3))
++              {
++                continue;
++              }
++            }
+           }
+         }
+ 
+         ApplyPrimvars(attributes, name, value, element, std);
++        if (pointsDirty && !wroteFreshDeformDelta && name == deformAovName &&
++            value.IsHolding<VtVec3fArray>())
++        {
++          const auto &deltas = value.UncheckedGet<VtVec3fArray>();
++          static_assert(sizeof(GfVec3f) == 3 * sizeof(float), "GfVec3f must be 3 packed floats");
++          if (metalfx_vec3f_array_has_nonzero(reinterpret_cast<const float *>(deltas.data()),
++                                              deltas.size()))
++          {
++            wroteFreshDeformDelta = true;
++          }
++        }
+         if (subdivision && std == ATTR_STD_UV && interpolation.first != HdInterpolationFaceVarying)
+         {
+           /* Other domains used linear subdivision before corner conversion. */
+-          attributes.find(name)->flags |= ATTR_SUBDIVIDE_LINEAR_FVAR;
++          if (Attribute *attr = attributes.find(name)) {
++            attr->flags |= ATTR_SUBDIVIDE_LINEAR_FVAR;
++          }
+         }
+       }
+     }
+   }
+ 
++  if (wroteFreshDeformDelta) {
++    if (const auto *const renderParam = static_cast<const HdCyclesSession *>(
++            sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam()))
++    {
++      if (renderParam->session) {
++        renderParam->session->notify_deform_delta_synced();
++      }
++    }
++  }
++
+   /* Tangents are derived from UVs and may include named or fallback maps. */
+   for (const AttributeStandard std : {ATTR_STD_UV_TANGENT,
+                                       ATTR_STD_UV_TANGENT_SIGN,
+@@ -478,8 +1247,10 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+ {
+   // Clear geometry before populating it again with updated topology
+   _geom->clear(true);
++  _uniformCage.reset();
+ 
+   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
++  const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
+   const HdLegacyDisplayStyleSchema displayStyleSchema = HdLegacyDisplayStyleSchema::GetFromParent(
+       prim.dataSource);
+ 
+@@ -487,6 +1258,18 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+   if (auto ds = displayStyleSchema.GetRefineLevel()) {
+     refineLevel = ds->GetTypedValue(0.0f);
+   }
++  /* Without a viewer refine level (silica-cycles-render reads a stage), the constant int primvar
++   * "cycles:subdivision:level" subdivides a bilinear or Catmull-Clark mesh: 2^level segments on
++   * every edge, as the Silica Maya plugin's MoonRay export tessellates Maya's smooth mesh
++   * preview (dicing rate set in PopulatePoints). */
++  _subdivisionFromPrimvar = false;
++  if (refineLevel <= 0) {
++    const VtValue level = ReadPrimvar(primvars, TfToken("cycles:subdivision:level"));
++    if (level.IsHolding<int>() && level.UncheckedGet<int>() > 0) {
++      refineLevel = std::min(level.UncheckedGet<int>(), 12);
++      _subdivisionFromPrimvar = true;
++    }
++  }
+   bool flatShadingEnabled = false;
+   if (auto ds = displayStyleSchema.GetFlatShadingEnabled()) {
+     flatShadingEnabled = ds->GetTypedValue(0.0f);
+@@ -560,7 +1343,21 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+   _topology.SetGeomSubsets(geomSubsetsList);
+ 
+   const TfToken subdivScheme = _topology.GetScheme();
+-  if (subdivScheme == PxOsdOpenSubdivTokens->bilinear && _topology.GetRefineLevel() > 0) {
++  bool uniformSubdiv = false;
++#ifdef WITH_OPENSUBDIV
++  if (subdivScheme == PxOsdOpenSubdivTokens->catmullClark && _topology.GetRefineLevel() > 0) {
++    const VtValue uniform = ReadPrimvar(primvars, TfToken("cycles:subdivision:uniform"));
++    if ((uniform.IsHolding<int>() && uniform.UncheckedGet<int>() != 0) ||
++        (uniform.IsHolding<bool>() && uniform.UncheckedGet<bool>()))
++    {
++      uniformSubdiv = true;
++    }
++  }
++#endif
++  if (uniformSubdiv) {
++    _geom->set_subdivision_type(Mesh::SUBDIVISION_NONE);
++  }
++  else if (subdivScheme == PxOsdOpenSubdivTokens->bilinear && _topology.GetRefineLevel() > 0) {
+     _geom->set_subdivision_type(Mesh::SUBDIVISION_LINEAR);
+   }
+   else if (subdivScheme == PxOsdOpenSubdivTokens->catmullClark && _topology.GetRefineLevel() > 0) {
+@@ -616,6 +1413,278 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+   const VtIntArray vertIndx = _topology.GetFaceVertexIndices();
+   const VtIntArray vertCounts = _topology.GetFaceVertexCounts();
+ 
++#ifdef WITH_OPENSUBDIV
++  if (uniformSubdiv) {
++    /* Build the finite level-N uniform OpenSubdiv cage (Maya's smooth mesh preview, as MtoA
++     * exports it) and give Cycles an ordinary triangle mesh. */
++    const PxOsdSubdivTags subdivTags = ReadSubdivTags(meshSchema);
++    _topology.SetSubdivTags(subdivTags);
++
++    const int numPoints = _topology.GetNumPoints();
++    const int numFaces = _topology.GetNumFaces();
++    size_t numCorners = 0;
++    bool validBaseTopo = numPoints > 0 && numFaces > 0;
++    for (const int vertCount : vertCounts) {
++      if (vertCount < 3 || static_cast<size_t>(vertCount) > vertIndx.size() - numCorners) {
++        validBaseTopo = false;
++        break;
++      }
++      numCorners += static_cast<size_t>(vertCount);
++    }
++    if (numCorners != vertIndx.size()) {
++      validBaseTopo = false;
++    }
++
++    if (validBaseTopo) {
++      static constexpr float CREASE_SCALE = 10.0f;
++      bool warnedCreases = false;
++      auto warnInvalidCreases = [&]() {
++        if (!warnedCreases) {
++          TF_WARN("Invalid crease data for %s", GetId().GetText());
++          warnedCreases = true;
++        }
++      };
++
++      std::vector<OpenSubdiv::Far::Index> creaseIndexPairs;
++      std::vector<float> creaseSharpnesses;
++      const VtIntArray creaseLengths = subdivTags.GetCreaseLengths();
++      const VtIntArray creaseIndices = subdivTags.GetCreaseIndices();
++      const VtFloatArray creaseWeights = subdivTags.GetCreaseWeights();
++      if (!creaseLengths.empty()) {
++        size_t totalIndices = 0;
++        size_t numCreases = 0;
++        bool validEdges = true;
++        for (const int creaseLength : creaseLengths) {
++          if (creaseLength < 2 || size_t(creaseLength) > creaseIndices.size() - totalIndices) {
++            validEdges = false;
++            break;
++          }
++          totalIndices += static_cast<size_t>(creaseLength);
++          numCreases += static_cast<size_t>(creaseLength - 1);
++        }
++        const bool perCreaseWeights = creaseWeights.size() == creaseLengths.size();
++        const bool perEdgeWeights = creaseWeights.size() == numCreases;
++        if (!validEdges || (!perCreaseWeights && !perEdgeWeights)) {
++          warnInvalidCreases();
++        }
++        else {
++          creaseIndexPairs.reserve(numCreases * 2);
++          creaseSharpnesses.reserve(numCreases);
++          size_t indexOffset = 0;
++          size_t creaseLengthOffset = 0;
++          size_t creaseWeightOffset = 0;
++          for (const int creaseLength : creaseLengths) {
++            for (int j = 0; j < creaseLength - 1; ++j, ++creaseWeightOffset) {
++              const int v0 = creaseIndices[indexOffset + j];
++              const int v1 = creaseIndices[indexOffset + j + 1];
++              if (v0 < 0 || v0 >= numPoints || v1 < 0 || v1 >= numPoints || v0 == v1) {
++                warnInvalidCreases();
++                continue;
++              }
++              const float sharpness = perCreaseWeights ? creaseWeights[creaseLengthOffset] :
++                                                         creaseWeights[creaseWeightOffset];
++              float weight = 0.0f;
++              if (!ConvertCreaseSharpness(sharpness, weight)) {
++                continue;
++              }
++              creaseIndexPairs.push_back(v0);
++              creaseIndexPairs.push_back(v1);
++              creaseSharpnesses.push_back(weight * CREASE_SCALE);
++            }
++            indexOffset += static_cast<size_t>(creaseLength);
++            creaseLengthOffset++;
++          }
++        }
++      }
++      else if (!creaseIndices.empty() || !creaseWeights.empty()) {
++        warnInvalidCreases();
++      }
++
++      std::vector<OpenSubdiv::Far::Index> cornerVertIndices;
++      std::vector<float> cornerSharpnesses;
++      const VtIntArray cornerIndices = subdivTags.GetCornerIndices();
++      const VtFloatArray cornerWeights = subdivTags.GetCornerWeights();
++      if (!cornerIndices.empty() || !cornerWeights.empty()) {
++        if (cornerIndices.size() != cornerWeights.size()) {
++          warnInvalidCreases();
++        }
++        else {
++          cornerVertIndices.reserve(cornerIndices.size());
++          cornerSharpnesses.reserve(cornerIndices.size());
++          for (size_t i = 0; i < cornerIndices.size(); ++i) {
++            const int vertex = cornerIndices[i];
++            if (vertex < 0 || vertex >= numPoints) {
++              warnInvalidCreases();
++              continue;
++            }
++            float weight = 0.0f;
++            if (!ConvertCreaseSharpness(cornerWeights[i], weight)) {
++              continue;
++            }
++            cornerVertIndices.push_back(vertex);
++            cornerSharpnesses.push_back(weight * CREASE_SCALE);
++          }
++        }
++      }
++
++      /* Prepare face-varying channels for needed face-varying primvars (UVs, colors, etc.). */
++      auto cage = std::make_unique<UniformCage>();
++      cage->leftHanded = (orientation == HdTokens->leftHanded);
++      Scene *const scene = const_cast<Scene *>(static_cast<const Scene *>(_geom->get_owner()));
++      std::vector<std::vector<OpenSubdiv::Far::Index>> fvarIndicesStorage;
++      std::vector<OpenSubdiv::Far::TopologyDescriptor::FVarChannel> fvarChannels;
++      for (const TfToken &primvarName : PrimvarNamesAtInterpolation(primvars, HdInterpolationFaceVarying))
++      {
++        if (primvarName == HdTokens->points || primvarName == HdTokens->normals) {
++          continue;
++        }
++        const VtValue value = ReadPrimvar(primvars, primvarName);
++        if (value.IsEmpty()) {
++          continue;
++        }
++        const TfToken role = ReadPrimvarRole(primvars, primvarName);
++        const ustring name(primvarName.GetString());
++        const HdType valueType = HdGetValueTupleType(value).type;
++        AttributeStandard std = ATTR_STD_NONE;
++        if (role == HdPrimvarRoleTokens->textureCoordinate && valueType == HdTypeFloatVec2) {
++          std = ATTR_STD_UV;
++        }
++        if (!((std != ATTR_STD_NONE && _geom->need_attribute(scene, std)) ||
++              _geom->need_attribute(scene, name)))
++        {
++          continue;
++        }
++        VtValue mergedValues;
++        std::vector<OpenSubdiv::Far::Index> mergedCorners;
++        if (!MergeFVarPrimvar(
++                value, valueType, numPoints, vertCounts, vertIndx, mergedValues, mergedCorners))
++        {
++          continue;
++        }
++        const int channelIdx = static_cast<int>(fvarChannels.size());
++        fvarIndicesStorage.push_back(std::move(mergedCorners));
++        OpenSubdiv::Far::TopologyDescriptor::FVarChannel ch;
++        ch.numValues = static_cast<int>(mergedValues.GetArraySize());
++        fvarChannels.push_back(ch);
++        cage->fvarChannels.emplace(
++            primvarName,
++            UniformCage::FVarChannelData{channelIdx, valueType, std::move(mergedValues)});
++      }
++      for (size_t i = 0; i < fvarChannels.size(); ++i) {
++        fvarChannels[i].valueIndices = fvarIndicesStorage[i].data();
++      }
++
++      OpenSubdiv::Far::TopologyDescriptor desc;
++      desc.numVertices = numPoints;
++      desc.numFaces = numFaces;
++      desc.numVertsPerFace = vertCounts.data();
++      desc.vertIndicesPerFace = vertIndx.data();
++      desc.isLeftHanded = cage->leftHanded;
++      if (!creaseSharpnesses.empty()) {
++        desc.numCreases = static_cast<int>(creaseSharpnesses.size());
++        desc.creaseVertexIndexPairs = creaseIndexPairs.data();
++        desc.creaseWeights = creaseSharpnesses.data();
++      }
++      if (!cornerSharpnesses.empty()) {
++        desc.numCorners = static_cast<int>(cornerSharpnesses.size());
++        desc.cornerVertexIndices = cornerVertIndices.data();
++        desc.cornerWeights = cornerSharpnesses.data();
++      }
++      std::vector<OpenSubdiv::Far::Index> validHoles;
++      if (!holeIndices.empty()) {
++        validHoles.reserve(holeIndices.size());
++        for (const int hole : holeIndices) {
++          if (hole >= 0 && hole < numFaces) {
++            validHoles.push_back(hole);
++          }
++        }
++        if (!validHoles.empty()) {
++          desc.numHoles = static_cast<int>(validHoles.size());
++          desc.holeIndices = validHoles.data();
++        }
++      }
++      if (!fvarChannels.empty()) {
++        desc.numFVarChannels = static_cast<int>(fvarChannels.size());
++        desc.fvarChannels = fvarChannels.data();
++      }
++
++      const OpenSubdiv::Sdc::Options sdcOptions = BuildUniformSdcOptions(subdivTags);
++      cage->refiner.reset(OpenSubdiv::Far::TopologyRefinerFactory<OpenSubdiv::Far::TopologyDescriptor>::Create(
++          desc,
++          OpenSubdiv::Far::TopologyRefinerFactory<OpenSubdiv::Far::TopologyDescriptor>::Options(
++              OpenSubdiv::Sdc::SCHEME_CATMARK, sdcOptions)));
++
++      if (cage->refiner) {
++        const int level = _topology.GetRefineLevel();
++        OpenSubdiv::Far::TopologyRefiner::UniformOptions uniformOptions(level);
++        uniformOptions.fullTopologyInLastLevel = false;
++        cage->refiner->RefineUniform(uniformOptions);
++
++        const OpenSubdiv::Far::TopologyLevel &lastLevel = cage->refiner->GetLevel(level);
++        const int numRefinedVerts = lastLevel.GetNumVertices();
++        const int numRefinedFaces = lastLevel.GetNumFaces();
++        size_t numTriangles = 0;
++        for (int f = 0; f < numRefinedFaces; ++f) {
++          if (lastLevel.IsFaceHole(f)) {
++            continue;
++          }
++          const int n = lastLevel.GetFaceVertices(f).size();
++          if (n >= 3) {
++            numTriangles += static_cast<size_t>(n - 2);
++          }
++        }
++
++        _geom->resize_mesh(numRefinedVerts, static_cast<int>(numTriangles));
++        int *geom_indices = _geom->get_triangles().data();
++        int *shader = _geom->get_shader().data();
++        cage->triBaseFace.reserve(numTriangles);
++
++        size_t triIdx = 0;
++        for (int f = 0; f < numRefinedFaces; ++f) {
++          if (lastLevel.IsFaceHole(f)) {
++            continue;
++          }
++          const OpenSubdiv::Far::ConstIndexArray fv = lastLevel.GetFaceVertices(f);
++          const int n = fv.size();
++          if (n < 3) {
++            continue;
++          }
++          int baseFace = f;
++          for (int lvl = level; lvl > 0; --lvl) {
++            baseFace = cage->refiner->GetLevel(lvl).GetFaceParentFace(baseFace);
++          }
++          const int faceShader = (baseFace >= 0 && static_cast<size_t>(baseFace) < faceShaders.size()) ?
++                                     faceShaders[baseFace] :
++                                     0;
++          for (int j = 1; j < n - 1; ++j, ++triIdx) {
++            if (cage->leftHanded) {
++              geom_indices[triIdx * 3 + 0] = fv[0];
++              geom_indices[triIdx * 3 + 1] = fv[j + 1];
++              geom_indices[triIdx * 3 + 2] = fv[j];
++            }
++            else {
++              geom_indices[triIdx * 3 + 0] = fv[0];
++              geom_indices[triIdx * 3 + 1] = fv[j];
++              geom_indices[triIdx * 3 + 2] = fv[j + 1];
++            }
++            shader[triIdx] = faceShader;
++            cage->triBaseFace.push_back(baseFace);
++          }
++        }
++
++        std::ranges::fill(_geom->get_smooth(), smooth);
++        _geom->tag_triangles_modified();
++        _geom->tag_shader_modified();
++        _geom->tag_smooth_modified();
++        _uniformCage = std::move(cage);
++        return;
++      }
++      TF_WARN("Uniform OpenSubdiv refinement failed for %s; falling back to polygons",
++              GetId().GetText());
++    }
++  }
++#endif  // WITH_OPENSUBDIV
++
+   if (!subdivision) {
+     VtVec3iArray triangles;
+     _util.ComputeTriangleIndices(&triangles, &_primitiveParams);
+@@ -643,34 +1712,49 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+     _geom->tag_smooth_modified();
+   }
+   else {
+-    const HdSubdivisionTagsSchema subdivSchema = HdSubdivisionTagsSchema::GetFromParent(
+-        prim.dataSource);
+-    PxOsdSubdivTags subdivTags;
+-    if (auto ds = subdivSchema.GetInterpolateBoundary()) {
+-      subdivTags.SetVertexInterpolationRule(ds->GetTypedValue(0.0f));
++    /* The scene index publishes the subdivision tags inside the mesh container (HdMeshSchema),
++     * not at the prim root. */
++    const PxOsdSubdivTags subdivTags = ReadSubdivTags(meshSchema);
++    _topology.SetSubdivTags(subdivTags);
++
++    Mesh::SubdivisionBoundaryInterpolation boundaryInterp =
++        Mesh::SUBDIVISION_BOUNDARY_EDGE_AND_CORNER;
++    const TfToken vtxRule = subdivTags.GetVertexInterpolationRule();
++    if (vtxRule == PxOsdOpenSubdivTokens->none) {
++      boundaryInterp = Mesh::SUBDIVISION_BOUNDARY_NONE;
+     }
+-    if (auto ds = subdivSchema.GetFaceVaryingLinearInterpolation()) {
+-      subdivTags.SetFaceVaryingInterpolationRule(ds->GetTypedValue(0.0f));
++    else if (vtxRule == PxOsdOpenSubdivTokens->edgeOnly) {
++      boundaryInterp = Mesh::SUBDIVISION_BOUNDARY_EDGE_ONLY;
+     }
+-    if (auto ds = subdivSchema.GetTriangleSubdivisionRule()) {
+-      subdivTags.SetTriangleSubdivision(ds->GetTypedValue(0.0f));
++    else if (vtxRule == PxOsdOpenSubdivTokens->edgeAndCorner) {
++      boundaryInterp = Mesh::SUBDIVISION_BOUNDARY_EDGE_AND_CORNER;
+     }
+-    if (auto ds = subdivSchema.GetCornerIndices()) {
+-      subdivTags.SetCornerIndices(ds->GetTypedValue(0.0f));
++    _geom->set_subdivision_boundary_interpolation(boundaryInterp);
++
++    Mesh::SubdivisionFVarInterpolation fvarInterp = Mesh::SUBDIVISION_FVAR_LINEAR_CORNERS_PLUS1;
++    const TfToken fvarRule = subdivTags.GetFaceVaryingInterpolationRule();
++    if (fvarRule == PxOsdOpenSubdivTokens->none) {
++      fvarInterp = Mesh::SUBDIVISION_FVAR_LINEAR_NONE;
+     }
+-    if (auto ds = subdivSchema.GetCornerSharpnesses()) {
+-      subdivTags.SetCornerWeights(ds->GetTypedValue(0.0f));
++    else if (fvarRule == PxOsdOpenSubdivTokens->cornersOnly) {
++      fvarInterp = Mesh::SUBDIVISION_FVAR_LINEAR_CORNERS_ONLY;
+     }
+-    if (auto ds = subdivSchema.GetCreaseIndices()) {
+-      subdivTags.SetCreaseIndices(ds->GetTypedValue(0.0f));
++    else if (fvarRule == PxOsdOpenSubdivTokens->cornersPlus1) {
++      fvarInterp = Mesh::SUBDIVISION_FVAR_LINEAR_CORNERS_PLUS1;
+     }
+-    if (auto ds = subdivSchema.GetCreaseLengths()) {
+-      subdivTags.SetCreaseLengths(ds->GetTypedValue(0.0f));
++    else if (fvarRule == PxOsdOpenSubdivTokens->cornersPlus2) {
++      fvarInterp = Mesh::SUBDIVISION_FVAR_LINEAR_CORNERS_PLUS2;
+     }
+-    if (auto ds = subdivSchema.GetCreaseSharpnesses()) {
+-      subdivTags.SetCreaseWeights(ds->GetTypedValue(0.0f));
++    else if (fvarRule == PxOsdOpenSubdivTokens->boundaries) {
++      fvarInterp = Mesh::SUBDIVISION_FVAR_LINEAR_BOUNDARIES;
+     }
+-    _topology.SetSubdivTags(subdivTags);
++    else if (fvarRule == PxOsdOpenSubdivTokens->all) {
++      fvarInterp = Mesh::SUBDIVISION_FVAR_LINEAR_ALL;
++    }
++    _geom->set_subdivision_fvar_interpolation(fvarInterp);
++    /* USD/OpenSubdiv/Arnold do not synthesize vertex creases on valence-2 vertices from edge
++     * creases, so gate off Blender's valence-2 corner-sharpening heuristic. */
++    _geom->set_subd_sharpen_valence2_corners(false);
+ 
+     size_t numCorners = 0;
+     for (const int vertCount : vertCounts) {
+@@ -688,7 +1772,6 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+     int *subd_num_corners = _geom->get_subd_num_corners().data();
+     int *subd_ptex_offset = _geom->get_subd_ptex_offset().data();
+ 
+-    // TODO: Handle hole indices
+     int ptex_offset = 0;
+     size_t faceIndex = 0;
+     size_t indexOffset = 0;
+@@ -703,6 +1786,15 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+       indexOffset += vertCount;
+     }
+ 
++    array<int> subd_hole_faces;
++    const int numFaces = _topology.GetNumFaces();
++    for (const int hole : holeIndices) {
++      if (hole >= 0 && hole < numFaces) {
++        subd_hole_faces.push_back_slow(hole);
++      }
++    }
++    _geom->set_subd_hole_faces(subd_hole_faces);
++
+     std::copy_n(faceShaders.data(), faceShaders.size(), _geom->get_subd_shader().data());
+     std::ranges::fill(_geom->get_subd_smooth(), smooth);
+ 
+@@ -713,45 +1805,105 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+     _geom->tag_subd_smooth_modified();
+     _geom->tag_subd_ptex_offset_modified();
+ 
++    bool warnedCreases = false;
++    auto warnInvalidCreases = [&]() {
++      if (!warnedCreases) {
++        TF_WARN("Invalid crease data for %s", GetId().GetText());
++        warnedCreases = true;
++      }
++    };
++
++    const int numPoints = _topology.GetNumPoints();
+     const VtIntArray creaseLengths = subdivTags.GetCreaseLengths();
++    const VtIntArray creaseIndices = subdivTags.GetCreaseIndices();
++    const VtFloatArray creaseWeights = subdivTags.GetCreaseWeights();
+     if (!creaseLengths.empty()) {
++      size_t totalIndices = 0;
+       size_t numCreases = 0;
++      bool validEdges = true;
+       for (const int creaseLength : creaseLengths) {
+-        numCreases += creaseLength - 1;
++        if (creaseLength < 2 || size_t(creaseLength) > creaseIndices.size() - totalIndices) {
++          validEdges = false;
++          break;
++        }
++        totalIndices += static_cast<size_t>(creaseLength);
++        numCreases += static_cast<size_t>(creaseLength - 1);
+       }
+ 
+-      _geom->reserve_subd_creases(numCreases);
+-
+-      const VtIntArray creaseIndices = subdivTags.GetCreaseIndices();
+-      const VtFloatArray creaseWeights = subdivTags.GetCreaseWeights();
++      const bool perCreaseWeights = creaseWeights.size() == creaseLengths.size();
++      const bool perEdgeWeights = creaseWeights.size() == numCreases;
++      if (!validEdges || (!perCreaseWeights && !perEdgeWeights)) {
++        warnInvalidCreases();
++      }
++      else {
++        _geom->reserve_subd_creases(numCreases);
++
++        indexOffset = 0;
++        size_t creaseLengthOffset = 0;
++        size_t creaseWeightOffset = 0;
++        for (const int creaseLength : creaseLengths) {
++          for (int j = 0; j < creaseLength - 1; ++j, ++creaseWeightOffset) {
++            const int v0 = creaseIndices[indexOffset + j];
++            const int v1 = creaseIndices[indexOffset + j + 1];
++            if (v0 < 0 || v0 >= numPoints || v1 < 0 || v1 >= numPoints) {
++              warnInvalidCreases();
++              continue;
++            }
+ 
+-      indexOffset = 0;
+-      size_t creaseLengthOffset = 0;
+-      size_t createWeightOffset = 0;
+-      for (const int creaseLength : creaseLengths) {
+-        for (int j = 0; j < creaseLength - 1; ++j, ++createWeightOffset) {
+-          const int v0 = creaseIndices[indexOffset + j];
+-          const int v1 = creaseIndices[indexOffset + j + 1];
++            const float sharpness = perCreaseWeights ? creaseWeights[creaseLengthOffset] :
++                                                       creaseWeights[creaseWeightOffset];
++            float weight = 0.0f;
++            if (!ConvertCreaseSharpness(sharpness, weight)) {
++              continue;
++            }
+ 
+-          const float weight = creaseWeights.size() == creaseLengths.size() ?
+-                                   creaseWeights[creaseLengthOffset] :
+-                                   creaseWeights[createWeightOffset];
++            _geom->add_edge_crease(v0, v1, weight);
++          }
+ 
+-          _geom->add_edge_crease(v0, v1, weight);
++          indexOffset += static_cast<size_t>(creaseLength);
++          creaseLengthOffset++;
+         }
++      }
++    }
++    else if (!creaseIndices.empty() || !creaseWeights.empty()) {
++      warnInvalidCreases();
++    }
+ 
+-        indexOffset += creaseLength;
+-        creaseLengthOffset++;
++    if (!_geom->get_subd_vert_creases().empty() || !_geom->get_subd_vert_creases_weight().empty())
++    {
++      array<int> emptyVertCreases;
++      array<float> emptyVertCreasesWeight;
++      _geom->set_subd_vert_creases(emptyVertCreases);
++      _geom->set_subd_vert_creases_weight(emptyVertCreasesWeight);
++    }
++
++    const VtIntArray cornerIndices = subdivTags.GetCornerIndices();
++    const VtFloatArray cornerWeights = subdivTags.GetCornerWeights();
++    if (!cornerIndices.empty() || !cornerWeights.empty()) {
++      if (cornerIndices.size() != cornerWeights.size()) {
++        warnInvalidCreases();
+       }
++      else {
++        for (size_t i = 0; i < cornerIndices.size(); ++i) {
++          const int vertex = cornerIndices[i];
++          if (vertex < 0 || vertex >= numPoints) {
++            warnInvalidCreases();
++            continue;
++          }
+ 
+-      const VtIntArray cornerIndices = subdivTags.GetCornerIndices();
+-      const VtFloatArray cornerWeights = subdivTags.GetCornerWeights();
++          float weight = 0.0f;
++          if (!ConvertCreaseSharpness(cornerWeights[i], weight)) {
++            continue;
++          }
+ 
+-      for (size_t i = 0; i < cornerIndices.size(); ++i) {
+-        _geom->add_vertex_crease(cornerIndices[i], cornerWeights[i]);
++          _geom->add_vertex_crease(vertex, weight);
++        }
+       }
+     }
+ 
++    _geom->set_subd_adaptive_space(_subdivisionFromPrimvar ?
++                                       Mesh::SUBDIVISION_ADAPTIVE_SPACE_OBJECT :
++                                       Mesh::SUBDIVISION_ADAPTIVE_SPACE_PIXEL);
+     _geom->set_subd_dicing_rate(1.0f);
+     _geom->set_subd_max_level(_topology.GetRefineLevel());
+     if (!_instances.empty()) {
+@@ -764,6 +1916,7 @@ void HdCyclesMesh::Finalize(PXR_NS::HdRenderParam *renderParam)
+ {
+   _topology = HdMeshTopology();
+   _primitiveParams.clear();
++  _uniformCage.reset();
+ 
+   HdCyclesGeometry<PXR_NS::HdMesh, Mesh>::Finalize(renderParam);
+ }
+diff --git a/src/hydra/mesh.h b/src/hydra/mesh.h
+index ac1b38d..c4ed8c4 100644
+--- a/src/hydra/mesh.h
++++ b/src/hydra/mesh.h
+@@ -8,6 +8,8 @@
+ #include "hydra/config.h"
+ #include "hydra/geometry.h"
+ 
++#include <memory>
++
+ #include <pxr/imaging/hd/mesh.h>
+ #include <pxr/imaging/hd/meshUtil.h>
+ 
+@@ -23,6 +25,8 @@ class HdCyclesMesh final : public HdCyclesGeometry<PXR_NS::HdMesh, CCL_NS::Mesh>
+   void Finalize(PXR_NS::HdRenderParam *renderParam) override;
+ 
+  private:
++  struct UniformCage;
++
+   PXR_NS::HdDirtyBits _PropagateDirtyBits(PXR_NS::HdDirtyBits bits) const override;
+ 
+   void Populate(PXR_NS::HdSceneDelegate *sceneDelegate,
+@@ -32,13 +36,15 @@ class HdCyclesMesh final : public HdCyclesGeometry<PXR_NS::HdMesh, CCL_NS::Mesh>
+   void PopulatePoints(PXR_NS::HdSceneDelegate *sceneDelegate);
+   void PopulateNormals(PXR_NS::HdSceneDelegate *sceneDelegate);
+ 
+-  void PopulatePrimvars(PXR_NS::HdSceneDelegate *sceneDelegate);
++  void PopulatePrimvars(PXR_NS::HdSceneDelegate *sceneDelegate, bool pointsDirty);
+ 
+   void PopulateTopology(PXR_NS::HdSceneDelegate *sceneDelegate);
+ 
+   PXR_NS::HdMeshUtil _util;
+   PXR_NS::HdMeshTopology _topology;
+   PXR_NS::VtIntArray _primitiveParams;
++  bool _subdivisionFromPrimvar = false;
++  std::unique_ptr<UniformCage> _uniformCage;
+ };
+ 
+ HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/app/silica_cycles_render.cpp b/src/app/silica_cycles_render.cpp
+new file mode 100644
+index 0000000..d255fa3
+--- /dev/null
++++ b/src/app/silica_cycles_render.cpp
+@@ -0,0 +1,2408 @@
++/* SPDX-FileCopyrightText: 2026 Silica-Maya
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * silica-cycles-render: headless final-frame renderer for the Silica Maya plugin.
++ *
++ * Reads a USD stage written by the plugin (MayaUSD geometry and camera, Cycles material networks,
++ * UsdLux lights, a UsdRender.Settings prim) through hdCycles' scene population, renders it with a
++ * Cycles session and writes every requested pass to its own EXR at the path the plugin's pipeline
++ * already uses for MoonRay output, so display, Light Mixer and the Cryptomatte picker read it as is.
++ * Requesting a denoised output runs Cycles' own OIDN on the rendered frame.
++ *
++ *   silica-cycles-render --input scene.usda --output beauty=out.exr [--output albedo=a.exr ...]
++ *
++ * Differences to Cycles' own standalone app: the camera and resolution come from the render
++ * settings prim (or --camera/--width/--height) and are set before the camera is applied, the
++ * stage is read at --time, objects and materials get their USD paths as Cryptomatte names, light
++ * groups come from the primvar "cycles:lightgroup" on lights and emissive meshes, per-object ray
++ * visibility, shadow catchers and holdouts from constant bool primvars on geometry prims
++ * ("cycles:visibility:camera|shadow|diffuse|glossy|transmission", "cycles:is_shadow_catcher",
++ * "cycles:is_holdout"; the shadow catcher is Cycles' approximate one: over a transparent
++ * background its shadow is the beauty's alpha, over a dome light it darkens the dome), USD's own scene
++ * index chain brings native instancing, point instancers and NURBS, auto tiles are off (multi-tile renders
++ * never reach an output driver), --region renders a window of the frame into full-size EXRs (the
++ * Frame Buffer's render region), --shutter renders motion blur over [--time + offset, --time +
++ * offset + shutter] (--shutter-offset, default 0: the window opens at --time; -shutter/2 centres it
++ * on the frame as Arnold does, -shutter ends it there; the patched hdCycles reads transforms, points
++ * and instances at its start, middle and end), and --motion-pass with --time T samples T-1, T and T+1 for a sharp
++ * render at T. Use --output motion=out.exr for Nuke's forward and backward u/v vectors in pixels
++ * (+u right, +v up). --motion-pass and a positive --shutter are mutually exclusive. An output
++ * path ending in .pfm gets a PFM instead of an EXR for colour or depth (the Frame Buffer's IPR
++ * reads the beauty without EXR encoding and decoding). Render failures give a non-zero exit code.
++ * If denoising alone fails, the driver reports the failure and keeps the raw outputs.
++ *
++ * Serve mode (the Frame Buffer's Auto-IPR) keeps the process, the USD plugins, the Cycles session
++ * with its device and kernels, and the populated scene between renders:
++ *
++ *   silica-cycles-render --serve [--device METAL] [--threads N] [--ocio-config PATH] [--bvh static|dynamic]
++ *
++ * stdin takes one request per line, fields separated by tabs:
++ *
++ *   render <id> <the arguments of a single render>   e.g. render 7 --input a.usd --output beauty=b.exr
++ *   cancel <id>                                      stop request <id>, queued or rendering
++ *   quit
++ *
++ * stdout gives a "ready" line once the device is created ({"ready": true, "protocol": 1,
++ * "formats": ["exr", "pfm"], "device": "...", "scene_linear_interop_id": "...", "is_rec709": true};
++ * writes, a driver without it writes EXRs only), then one JSON line per request:
++ * {"id": 7, "status": "ok" | "cancelled" | "error", "code": <the single render's exit code>,
++ * "error": "...", "scene": "new" | "updated", "seconds": {"session": ..., "load": ..., "sync": ...,
++ * "setup": ..., "render": ..., "bvh": ..., "path_trace": ..., "denoise": ..., "output": ...,
++ * "stage_update_path": "time_step" | "transfer_content" | "open"}}. Everything else the process
++ * prints goes to stderr. A request whose input is the already-open stage with an unchanged file
++ * stamp and a different --time steps the stage time and syncs directly, skipping reopen and
++ * TransferContent ("time_step"). Any other request whose stage is in the folder of the open one is
++ * applied in place: its root layer replaces the open root layer's content (layers are detached, so
++ * USD sends fine-grained change notices), hdCycles syncs only what changed and the session is reset
++ * ("transfer_content"). Any other stage, --fresh, a changed stage unit or up axis, or a used layer
++ * changed on disk populates the scene anew ("open"). A cancelled request writes no outputs. A
++ * device error ends the process.
++ */
++
++#include "device/device.h"
++#include "integrator/path_trace.h"
++#include "scene/background.h"
++#include "scene/camera.h"
++#include "scene/film.h"
++#include "scene/integrator.h"
++#include "scene/light.h"
++#include "scene/object.h"
++#include "scene/pass.h"
++#include "scene/scene.h"
++#include "scene/shader.h"
++#include "session/buffers.h"
++#include "session/output_driver.h"
++#include "session/session.h"
++
++#include "util/args.h"
++#include "util/colorspace.h"
++#include "util/log.h"
++#include "util/murmurhash.h"
++#include "util/openimagedenoise.h"
++#include "util/path.h"
++#include "util/string.h"
++#include "util/time.h"
++#include "util/unique_ptr.h"
++
++#include "hydra/camera.h"
++#include "hydra/render_delegate.h"
++#include "hydra/session.h"
++
++#ifdef WITH_OCIO
++#  include <OpenColorIO/OpenColorIO.h>
++namespace OCIO = OCIO_NAMESPACE;
++#endif
++
++#include <OpenImageIO/imageio.h>
++
++#include <pxr/base/plug/registry.h>
++#include <pxr/base/tf/pathUtils.h>
++#include <pxr/imaging/hd/categoriesSchema.h>
++#include <pxr/imaging/hd/collectionsSchema.h>
++#include <pxr/imaging/hd/instanceCategoriesSchema.h>
++#include <pxr/imaging/hd/instancerTopologySchema.h>
++#include <pxr/imaging/hd/legacyTaskFactory.h>
++#include <pxr/imaging/hd/legacyTaskSchema.h>
++#include <pxr/imaging/hd/mergingSceneIndex.h>
++#include <pxr/imaging/hd/renderDelegate.h>
++#include <pxr/imaging/hd/renderIndex.h>
++#include <pxr/imaging/hd/retainedDataSource.h>
++#include <pxr/imaging/hd/retainedSceneIndex.h>
++#include <pxr/imaging/hd/rprimCollection.h>
++#include <pxr/imaging/hd/task.h>
++#include <pxr/imaging/hd/tokens.h>
++#include <pxr/imaging/hdsi/extComputationPrimvarPruningSceneIndex.h>
++#include <pxr/imaging/hdsi/lightLinkingSceneIndex.h>
++#include <pxr/imaging/hdsi/implicitSurfaceSceneIndex.h>
++#include <pxr/imaging/hdsi/nurbsApproximatingSceneIndex.h>
++#include <pxr/usd/sdf/layer.h>
++#include <pxr/usd/usd/primRange.h>
++#include <pxr/usd/usd/stage.h>
++#include <pxr/usd/usdGeom/camera.h>
++#include <pxr/usd/usdGeom/gprim.h>
++#include <pxr/usd/usdGeom/metrics.h>
++#include <pxr/usd/usdGeom/primvarsAPI.h>
++#include <pxr/usd/usdLux/lightAPI.h>
++#include <pxr/usd/usdRender/settings.h>
++#include <pxr/usdImaging/usdImaging/materialBindingsResolvingSceneIndex.h>
++#include <pxr/usdImaging/usdImaging/sceneIndices.h>
++#include <pxr/usdImaging/usdImaging/stageSceneIndex.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <deque>
++#include <iostream>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <set>
++#include <thread>
++
++#include <sys/stat.h>
++#include <unistd.h>
++
++using namespace ccl;
++PXR_NAMESPACE_USING_DIRECTIVE
++
++namespace {
++
++/* ------------------------------------------------------------------------------------------- */
++/* Options */
++
++struct Output {
++  string kind;  /* beauty, denoised, albedo, normal, depth, position, cryptomatte, ... or lg:<group> */
++  string path;
++};
++
++struct Options {
++  string input;
++  vector<Output> outputs;
++  string camera;
++  string stats_path;
++  string ocio_config;
++  string device = "METAL";
++  double time = std::numeric_limits<double>::quiet_NaN();
++  float shutter = 0.0f; /* motion blur over [time + offset, time + offset + shutter] frames; 0 = none */
++  float shutter_offset = 0.0f; /* where the window opens, relative to time: -shutter..0 */
++  int width = 0;
++  int height = 0;
++  int samples = -1;
++  int threads = 0;
++  int seed = 0;
++  int cryptomatte_depth = 3;
++  int max_bounces = -1;
++  int diffuse_bounces = -1;
++  int glossy_bounces = -1;
++  int transmission_bounces = -1;
++  int volume_bounces = -1;
++  float adaptive_threshold = 0.0f; /* 0 = no adaptive sampling (deterministic sample count) */
++  float clamp_direct = 0.0f;
++  float clamp_indirect = 0.0f;
++  FilterType filter_type = FILTER_BLACKMAN_HARRIS;
++  float filter_width = 1.5f;
++  DenoiserQuality denoise_quality = DENOISER_QUALITY_HIGH;
++  DenoiserPrefilter denoise_prefilter = DENOISER_PREFILTER_ACCURATE;
++  DenoiserPassMask denoise_guides = DENOISER_PASS_ALBEDO | DENOISER_PASS_NORMAL;
++  bool denoise_use_gpu = true;
++  /* The denoised output's denoiser; MetalFX also upscales by upscale_factor (1 = none). */
++  DenoiserType denoiser_type = DENOISER_OPENIMAGEDENOISE;
++  float upscale_factor = 1.0f;
++  float time_limit = 0.0f;
++  bool transparent = false;
++  bool opaque = false;
++  bool quiet = false;
++  /* SceneParams' own default, so a render without --bvh builds the BVH as before. */
++  BVHType bvh_type = BVH_TYPE_DYNAMIC;
++  bool motion_pass = false;
++  bool serve = false; /* keep the session and take requests on stdin */
++  bool fresh = false; /* serve request: populate the scene anew */
++  /* Render window in image pixels, top-left origin, end exclusive; x1 < 0 = whole frame. */
++  int region_x0 = 0, region_y0 = 0, region_x1 = -1, region_y1 = -1;
++};
++
++/* The motion blur shutter a render uses: --shutter needs --time (the stage's time samples are
++ * read around it); without it the stage's default values are rendered, without motion blur. */
++static float motion_shutter(const Options &options)
++{
++  if (options.shutter <= 0.0f) {
++    return 0.0f;
++  }
++  if (std::isnan(options.time)) {
++    static bool warned = false;
++    if (!warned) {
++      warned = true;
++      fprintf(stderr, "silica-cycles-render: --shutter without --time is ignored (no motion blur)\n");
++    }
++    return 0.0f;
++  }
++  return options.shutter;
++}
++
++/* The part of the image that is rendered: top-left origin, end exclusive. */
++struct Window {
++  int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
++  int full_width = 0, full_height = 0;
++
++  bool partial() const
++  {
++    return x0 > 0 || y0 > 0 || x1 < full_width || y1 < full_height;
++  }
++};
++
++static Window render_window(const Options &options, const int width, const int height)
++{
++  Window w;
++  w.full_width = width;
++  w.full_height = height;
++  w.x1 = width;
++  w.y1 = height;
++  if (options.region_x1 >= 0) {
++    w.x0 = std::clamp(options.region_x0, 0, width - 1);
++    w.y0 = std::clamp(options.region_y0, 0, height - 1);
++    w.x1 = std::clamp(options.region_x1, w.x0 + 1, width);
++    w.y1 = std::clamp(options.region_y1, w.y0 + 1, height);
++  }
++  return w;
++}
++
++/* ------------------------------------------------------------------------------------------- */
++/* Output driver: one EXR per requested pass, written from the final full-frame tile. */
++
++struct ExrColorMetadata {
++  bool active = false;
++  string color_space;
++  bool has_chromaticities = false;
++  float chromaticities[8] = {}; /* rx, ry, gx, gy, bx, by, wx, wy */
++};
++
++static ExrColorMetadata g_exr_color_metadata;
++
++struct PassOutput {
++  string pass_name;          /* Cycles pass name */
++  int components = 4;        /* channels read from Cycles */
++  vector<string> channels;   /* EXR channel names */
++  string path;
++  bool denoised = false;
++  DenoiserType denoiser = DENOISER_OPENIMAGEDENOISE; /* for the denoised output */
++  bool upscaled = false;      /* denoised output from a lower-resolution render */
++  float upscale_factor = 1.0f;
++  bool is_color = false;     /* scene-linear colour pass (beauty, denoised, albedo, light groups) */
++  string crypto_layer;       /* non-empty for Cryptomatte: layer name for channels and metadata */
++  int crypto_passes = 0;     /* number of 4-channel Cryptomatte passes */
++  string crypto_manifest;
++};
++
++class DriverSession final : public Session {
++ public:
++  using Session::Session;
++
++  const PathTrace &path_trace() const
++  {
++    return *path_trace_;
++  }
++};
++
++static string crypto_prefix(const string &layer)
++{
++  const uint32_t hash = util_murmur_hash3(layer.c_str(), layer.size(), 0);
++  return string_printf("cryptomatte/%07x/", hash >> 4);
++}
++
++/* An output path ending in .pfm is written as a PFM. */
++static bool is_pfm(const string &path)
++{
++  return path.size() > 4 && string_iequals(path.substr(path.size() - 4), ".pfm");
++}
++
++/* Tracks wall-clock time spent in Cycles' BVH build/refit and denoising status intervals. */
++struct RenderPhaseTimer {
++  enum Phase { OTHER, BVH, DENOISE };
++  std::mutex mutex;
++  Phase current = OTHER;
++  double since = 0.0;
++  double bvh = 0.0;
++  double denoise = 0.0;
++
++  void transition(const Phase next, const double now)
++  {
++    const std::lock_guard<std::mutex> lock(mutex);
++    if (current == BVH) {
++      bvh += now - since;
++    }
++    else if (current == DENOISE) {
++      denoise += now - since;
++    }
++    current = next;
++    since = now;
++  }
++};
++
++class MultiFileOutputDriver : public OutputDriver {
++ public:
++  /* Nothing is written once *stop is set (a cancelled serve request). */
++  MultiFileOutputDriver(vector<PassOutput> outputs, const Window &window, const PathTrace &path_trace,
++                        const std::atomic<bool> *stop = nullptr,
++                        RenderPhaseTimer *phase_timer = nullptr)
++      : outputs_(std::move(outputs)),
++        window_(window),
++        path_trace_(path_trace),
++        stop_(stop),
++        phase_timer_(phase_timer)
++  {
++  }
++
++  void write_render_tile(const Tile &tile) override
++  {
++    if (!(tile.size == tile.full_size)) {
++      return; /* only the full frame; auto tiles are off */
++    }
++    const double write_start = time_dt();
++    if (phase_timer_) {
++      phase_timer_->transition(RenderPhaseTimer::OTHER, write_start);
++    }
++    for (const PassOutput &output : outputs_) {
++      if (stop_ && *stop_) {
++        break;
++      }
++      /* get_pass_pixels falls back to the noisy pass when denoising fails. Only write a
++       * denoised-tagged file when Cycles actually produced a denoised result. */
++      PassOutput effective_output = output;
++      if (effective_output.denoised) {
++        const DenoiserType effective_type = path_trace_.get_effective_denoiser_type();
++        const float effective_upscale = path_trace_.get_effective_upscale_factor();
++        if (effective_output.denoiser == DENOISER_METALFX && effective_type != DENOISER_METALFX) {
++          fprintf(stderr,
++                  "silica-cycles-render: MetalFX fell back to %s at runtime\n",
++                  effective_type == DENOISER_OPENIMAGEDENOISE ? "OIDN" : "another denoiser");
++        }
++        effective_output.denoiser = effective_type;
++        effective_output.upscale_factor = effective_upscale;
++        effective_output.upscaled = effective_upscale > 1.0f;
++      }
++      const bool available = !effective_output.denoised || path_trace_.has_denoised_result();
++      if (available && write_output(tile, effective_output, window_, stop_)) {
++        written_++;
++        written_paths_.push_back(effective_output.path);
++      }
++      else if (output.denoised) {
++        missing_denoised_++;
++      }
++    }
++    write_seconds_ += time_dt() - write_start;
++  }
++
++  bool update_render_tile(const Tile & /*tile*/) override
++  {
++    return false;
++  }
++
++  int written() const
++  {
++    return written_;
++  }
++
++  int missing_denoised() const
++  {
++    return missing_denoised_;
++  }
++
++  double write_seconds() const
++  {
++    return write_seconds_;
++  }
++
++  /* A cancel that came while the outputs were written: remove the ones already in place. */
++  void remove_written()
++  {
++    for (const string &path : written_paths_) {
++      path_remove(path);
++    }
++    written_paths_.clear();
++  }
++
++ private:
++  static bool write_output(const Tile &tile, const PassOutput &output, const Window &window,
++                           const std::atomic<bool> *stop)
++  {
++    const int width = tile.size.x;
++    const int height = tile.size.y;
++    const int channels = int(output.channels.size());
++    const bool motion = output.pass_name == "motion";
++    vector<float> image(size_t(width) * height * channels);
++
++    if (output.crypto_passes > 0) {
++      /* Interleave the 4-channel Cryptomatte passes into one image (Cryptomatte00.RGBA, 01...). */
++      vector<float> pass(size_t(width) * height * 4);
++      for (int p = 0; p < output.crypto_passes; p++) {
++        const string name = string_printf("%s%02d", output.pass_name.c_str(), p);
++        if (!tile.get_pass_pixels(name, 4, pass.data())) {
++          fprintf(stderr, "silica-cycles-render: missing pass %s\n", name.c_str());
++          return false;
++        }
++        for (size_t i = 0; i < size_t(width) * height; i++) {
++          for (int c = 0; c < 4; c++) {
++            image[i * channels + p * 4 + c] = pass[i * 4 + c];
++          }
++        }
++      }
++    }
++    else if (!tile.get_pass_pixels(output.pass_name, output.components, image.data())) {
++      fprintf(stderr, "silica-cycles-render: missing pass %s\n", output.pass_name.c_str());
++      return false;
++    }
++    if (output.denoised && !output.upscaled) {
++      /* Use the same combined pass accessor as beauty, including shadow catcher compositing.
++       * An upscaled result has no full-resolution noisy pass; MetalFX upscales the alpha itself. */
++      vector<float> beauty(image.size());
++      if (!tile.get_pass_pixels("combined", 4, beauty.data())) {
++        return false;
++      }
++      for (size_t i = 3; i < image.size(); i += 4) {
++        image[i] = beauty[i];
++      }
++    }
++
++    /* Cycles hands out rows bottom-up; EXR is top-down. A region render is placed into a
++     * full-size image, zero (black, transparent, no Cryptomatte ID) outside the window. */
++    const int out_width = window.full_width;
++    const int out_height = window.full_height;
++    vector<float> frame(size_t(out_width) * out_height * channels, 0.0f);
++    for (int r = 0; r < height; r++) {
++      const float *src = image.data() + size_t(r) * width * channels;
++      float *dst = frame.data() + (size_t(window.y1 - 1 - r) * out_width + window.x0) * channels;
++      if (motion) {
++        /* Cycles stores (previous - center, center - next) in y-up raster pixels. Nuke
++         * wants (next - center, previous - center), also y-up. The row flip only moves pixels. */
++        for (int x = 0; x < width; x++, src += 4, dst += 4) {
++          dst[0] = 0.0f - src[2];
++          dst[1] = 0.0f - src[3];
++          dst[2] = src[0];
++          dst[3] = src[1];
++        }
++      }
++      else {
++        std::copy(src, src + size_t(width) * channels, dst);
++      }
++    }
++
++    const bool pfm = is_pfm(output.path);
++    const string staged = output.path + (pfm ? ".partial.pfm" : ".partial.exr");
++    bool ok;
++    if (pfm) {
++      ok = write_pfm(staged, frame, out_width, out_height, channels);
++    }
++    else {
++      OIIO::ImageSpec spec(out_width, out_height, channels, OIIO::TypeDesc::FLOAT);
++      spec.channelnames.assign(output.channels.begin(), output.channels.end());
++      if (motion) {
++        spec.alpha_channel = -1;
++      }
++      spec.attribute("compression", "zip");
++      spec.attribute("software", "silica-cycles-render (Cycles)");
++      if (output.is_color && g_exr_color_metadata.active) {
++        if (!g_exr_color_metadata.color_space.empty()) {
++          spec.attribute("oiio:ColorSpace", g_exr_color_metadata.color_space);
++        }
++        if (g_exr_color_metadata.has_chromaticities) {
++          spec.attribute("chromaticities",
++                         OIIO::TypeDesc(OIIO::TypeDesc::FLOAT, 8),
++                         g_exr_color_metadata.chromaticities);
++        }
++      }
++      if (output.denoised) {
++        spec.attribute("silica:denoiser",
++                       output.denoiser == DENOISER_METALFX ? "MetalFX" : "OIDN");
++        if (output.upscaled) {
++          spec.attribute("silica:upscale", output.upscale_factor);
++        }
++        spec.attribute("silica:denoise_mix", 100);
++      }
++      if (!output.crypto_layer.empty()) {
++        const string prefix = crypto_prefix(output.crypto_layer);
++        spec.attribute(prefix + "name", output.crypto_layer);
++        spec.attribute(prefix + "hash", "MurmurHash3_32");
++        spec.attribute(prefix + "conversion", "uint32_to_float32");
++        spec.attribute(prefix + "manifest", output.crypto_manifest);
++      }
++      unique_ptr<OIIO::ImageOutput> out(OIIO::ImageOutput::create(staged));
++      if (!out || !out->open(staged, spec)) {
++        fprintf(stderr, "silica-cycles-render: cannot write %s\n", output.path.c_str());
++        return false;
++      }
++      ok = out->write_image(OIIO::TypeDesc::FLOAT, frame.data());
++      ok = out->close() && ok;
++    }
++    if (stop && *stop) {
++      path_remove(staged);
++      return false;
++    }
++    if (!ok || std::rename(staged.c_str(), output.path.c_str()) != 0) {
++      fprintf(stderr, "silica-cycles-render: failed writing %s\n", output.path.c_str());
++      path_remove(staged);
++      return false;
++    }
++    return true;
++  }
++
++  /* PFM: the first three channels (one for a single-channel pass) of the top-down frame, rows
++   * bottom-up as PFM stores them, little-endian floats (scale -1). */
++  static bool write_pfm(const string &path, const vector<float> &frame, const int width,
++                        const int height, const int channels)
++  {
++    const int out_channels = channels >= 3 ? 3 : 1;
++    vector<float> pixels(size_t(width) * height * out_channels);
++    for (int y = 0; y < height; y++) {
++      const float *src = frame.data() + size_t(height - 1 - y) * width * channels;
++      float *dst = pixels.data() + size_t(y) * width * out_channels;
++      for (int x = 0; x < width; x++) {
++        for (int c = 0; c < out_channels; c++) {
++          dst[size_t(x) * out_channels + c] = src[size_t(x) * channels + c];
++        }
++      }
++    }
++    FILE *file = fopen(path.c_str(), "wb");
++    if (!file) {
++      fprintf(stderr, "silica-cycles-render: cannot write %s\n", path.c_str());
++      return false;
++    }
++    const string header = string_printf("%s\n%d %d\n-1.0\n", out_channels == 3 ? "PF" : "Pf", width,
++                                        height);
++    bool ok = fwrite(header.data(), 1, header.size(), file) == header.size();
++    ok = ok && fwrite(pixels.data(), sizeof(float), pixels.size(), file) == pixels.size();
++    return (fclose(file) == 0) && ok;
++  }
++
++  vector<PassOutput> outputs_;
++  Window window_;
++  const PathTrace &path_trace_;
++  const std::atomic<bool> *stop_;
++  RenderPhaseTimer *phase_timer_ = nullptr;
++  int written_ = 0;
++  int missing_denoised_ = 0;
++  double write_seconds_ = 0.0;
++  vector<string> written_paths_;
++};
++
++/* ------------------------------------------------------------------------------------------- */
++/* USD scene population (after hydra/file_reader.cpp, with time, camera and size choices). */
++
++class DummyHdTask : public HdTask {
++ public:
++  DummyHdTask(HdSceneDelegate * /*delegate*/, const SdfPath &id)
++      : HdTask(id), tags({HdRenderTagTokens->geometry, HdRenderTagTokens->render})
++  {
++  }
++
++ protected:
++  void Sync(HdSceneDelegate * /*delegate*/, HdTaskContext * /*ctx*/, HdDirtyBits * /*bits*/) override
++  {
++  }
++  void Prepare(HdTaskContext * /*ctx*/, HdRenderIndex * /*render_index*/) override {}
++  void Execute(HdTaskContext * /*ctx*/) override {}
++  const TfTokenVector &GetRenderTags() const override
++  {
++    return tags;
++  }
++  TfTokenVector tags;
++};
++
++/* What the plugin's object primvars ask of a Cycles object (the defaults when it has none). */
++struct ObjectFlags {
++  /* Volume scatter and raycast rays are never switched off, so a shown object never ends up
++   * with visibility 0, which is how hdCycles marks a hidden prim (name_objects). */
++  uint visibility = PATH_RAY_VISIBILITY_OBJECT_ALL;
++  bool shadow_catcher = false;
++  bool holdout = false;
++};
++
++/* Constant bool primvar -> the rays an object stops being seen by when it is false. */
++static const std::pair<const char *, uint> kVisibilityPrimvars[] = {
++    {"cycles:visibility:camera", PATH_RAY_VISIBILITY_CAMERA},
++    {"cycles:visibility:shadow", PATH_RAY_VISIBILITY_SHADOW},
++    {"cycles:visibility:diffuse", PATH_RAY_VISIBILITY_DIFFUSE},
++    {"cycles:visibility:glossy", PATH_RAY_VISIBILITY_GLOSSY},
++    {"cycles:visibility:transmission", PATH_RAY_VISIBILITY_TRANSMIT},
++};
++
++struct StageInfo {
++  SdfPath camera;
++  int width = 0;
++  int height = 0;
++  int samples = -1;
++  std::map<string, string> lightgroups; /* prim path (light or emissive mesh) -> group */
++  std::map<string, std::optional<bool>> light_camera_visibility; /* stage light -> optional override */
++  std::map<string, ObjectFlags> objects; /* geometry prim path -> flags, prims with flag primvars */
++};
++
++static bool read_bool_primvar(const UsdGeomPrimvarsAPI &primvars, const char *name, bool &value)
++{
++  const UsdGeomPrimvar primvar = primvars.GetPrimvar(TfToken(name));
++  VtValue v;
++  if (!primvar || !primvar.Get(&v)) {
++    return false;
++  }
++  if (v.IsHolding<bool>()) {
++    value = v.UncheckedGet<bool>();
++    return true;
++  }
++  if (v.IsHolding<int>()) {
++    value = v.UncheckedGet<int>() != 0;
++    return true;
++  }
++  return false;
++}
++
++/* The flags a geometry prim's primvars give; false when it has none. */
++static bool read_object_flags(const UsdPrim &prim, ObjectFlags &flags)
++{
++  const UsdGeomPrimvarsAPI primvars(prim);
++  bool found = false;
++  bool value = false;
++  for (const auto &[name, rays] : kVisibilityPrimvars) {
++    if (read_bool_primvar(primvars, name, value)) {
++      found = true;
++      if (!value) {
++        flags.visibility &= ~rays;
++      }
++    }
++  }
++  if (read_bool_primvar(primvars, "cycles:is_shadow_catcher", value)) {
++    found = true;
++    flags.shadow_catcher = value;
++  }
++  if (read_bool_primvar(primvars, "cycles:is_holdout", value)) {
++    found = true;
++    flags.holdout = value;
++  }
++  return found;
++}
++
++static StageInfo read_stage_info(const UsdStageRefPtr &stage, const Options &options)
++{
++  StageInfo info;
++  UsdRenderSettings settings = UsdRenderSettings::GetStageRenderSettings(stage);
++  const UsdTimeCode time = std::isnan(options.time) ? UsdTimeCode::Default() :
++                                                    UsdTimeCode(options.time);
++  const TfToken camera_visibility("visibleInPrimaryRay");
++  for (const UsdPrim &prim : stage->Traverse()) {
++    if (!settings && prim.IsA<UsdRenderSettings>()) {
++      settings = UsdRenderSettings(prim);
++    }
++    const UsdGeomPrimvar group = UsdGeomPrimvarsAPI(prim).GetPrimvar(TfToken("cycles:lightgroup"));
++    VtValue value;
++    if (group && group.Get(&value)) {
++      if (value.IsHolding<std::string>()) {
++        info.lightgroups[prim.GetPath().GetString()] = value.UncheckedGet<std::string>();
++      }
++      else if (value.IsHolding<TfToken>()) {
++        info.lightgroups[prim.GetPath().GetString()] = value.UncheckedGet<TfToken>().GetString();
++      }
++    }
++    ObjectFlags flags;
++    if (prim.IsA<UsdGeomGprim>() && read_object_flags(prim, flags)) {
++      info.objects[prim.GetPath().GetString()] = flags;
++    }
++    if (prim.HasAPI<UsdLuxLightAPI>()) {
++      auto &camera = info.light_camera_visibility[prim.GetPath().GetString()];
++      const UsdAttribute attr = prim.GetAttribute(camera_visibility);
++      bool visible;
++      if (attr && attr.Get(&visible, time)) {
++        camera = visible;
++      }
++    }
++  }
++  if (settings) {
++    SdfPathVector targets;
++    if (settings.GetCameraRel().GetForwardedTargets(&targets) && !targets.empty()) {
++      info.camera = targets[0];
++    }
++    GfVec2i resolution;
++    if (settings.GetResolutionAttr().Get(&resolution)) {
++      info.width = resolution[0];
++      info.height = resolution[1];
++    }
++    int samples = 0;
++    if (UsdAttribute attr = settings.GetPrim().GetAttribute(TfToken("cycles:samples"))) {
++      if (attr.Get(&samples)) {
++        info.samples = samples;
++      }
++    }
++  }
++  if (!options.camera.empty()) {
++    info.camera = SdfPath(options.camera);
++  }
++  if (info.camera.IsEmpty()) {
++    for (const UsdPrim &prim : stage->Traverse()) {
++      if (prim.IsA<UsdGeomCamera>()) {
++        info.camera = prim.GetPath();
++        break;
++      }
++    }
++  }
++  return info;
++}
++
++struct ObjectCounts {
++  int ray_visibility = 0, shadow_catchers = 0, holdouts = 0;
++};
++
++/* Cryptomatte names, light groups, light camera visibility and the object primvars' flags.
++ * Every object and the background get their group or none and every geometry object its flags
++ * or the defaults, so a scene updated in place matches a new one. */
++static ObjectCounts name_objects(Scene *scene, const StageInfo &info)
++{
++  ObjectCounts counts;
++  /* Set once after the loop: clearing and setting it again would mark the background modified
++   * on every request, which resets MetalFX's temporal history. */
++  ustring background_lightgroup;
++  bool found_dome = false;
++  bool background_camera = true;
++  for (Object *object : scene->objects) {
++    Geometry *geometry = object->get_geometry();
++    /* hdCycles names light objects after their prim; mesh objects keep Cycles' default node
++     * name ("object"), so they take their geometry's prim path. Instances of one prototype share
++     * that path (and so one Cryptomatte ID). */
++    if (geometry && !geometry->is_light() && !geometry->name.empty()) {
++      object->name = geometry->name;
++    }
++    const string name = object->name.string();
++    /* Every request, from the current prim path. A reused object must not keep an old asset. */
++    ustring asset_name;
++    if (name.size() > 1) {
++      const size_t slash = name.find('/', 1);
++      asset_name = ustring(slash == string::npos ? name : name.substr(0, slash));
++    }
++    object->set_asset_name(asset_name);
++    auto group = info.lightgroups.find(name);
++    const ustring lightgroup(group != info.lightgroups.end() ? group->second : string());
++    object->set_lightgroup(lightgroup);
++    if (!lightgroup.empty() && geometry && geometry->is_light() &&
++        static_cast<Light *>(geometry)->get_light_type() == LIGHT_BACKGROUND)
++    {
++      background_lightgroup = lightgroup; /* dome light */
++    }
++    if (geometry && geometry->is_light()) {
++      const auto camera = info.light_camera_visibility.find(name);
++      const bool stage_light = camera != info.light_camera_visibility.end();
++      if (static_cast<Light *>(geometry)->is_background_light()) {
++        /* Match HdCyclesSession::UpdateScene's choice of the first background light. */
++        if (!found_dome) {
++          found_dome = true;
++          background_camera = !stage_light || camera->second.value_or(true);
++        }
++      }
++      else if (stage_light) {
++        /* The plain USD attribute can change without dirtied light params. Reapply it
++         * every request, including the delegate's hidden default if it was removed. */
++        const uint visibility = object->get_visibility();
++        const uint updated = camera->second.value_or(false) ?
++                                 (visibility | PATH_RAY_VISIBILITY_CAMERA) :
++                                 (visibility & ~PATH_RAY_VISIBILITY_CAMERA);
++        if (updated != visibility) {
++          object->set_visibility(updated);
++          scene->light_manager->tag_update(scene, LightManager::LIGHT_MODIFIED);
++        }
++      }
++      /* On a light the flag means "lights the shadow catchers" (Blender's default for lights):
++       * hdCycles leaves it off, and a shadow catcher lit by no light catches no shadow. */
++      object->set_is_shadow_catcher(true);
++    }
++    else if (geometry) {
++      auto found = info.objects.find(name);
++      const ObjectFlags flags = found != info.objects.end() ? found->second : ObjectFlags();
++      /* hdCycles shows an object to every ray or, for a hidden prim, to none: only a shown one
++       * takes its rays (it stays non-zero, so a later update still tells the two apart). A hidden
++       * catcher would still switch the whole film to shadow catcher passes. */
++      const bool shown = object->get_visibility() != 0;
++      if (shown) {
++        object->set_visibility(flags.visibility);
++        counts.ray_visibility += flags.visibility != PATH_RAY_VISIBILITY_OBJECT_ALL;
++      }
++      object->set_is_shadow_catcher(shown && flags.shadow_catcher);
++      object->set_use_holdout(shown && flags.holdout);
++      counts.shadow_catchers += shown && flags.shadow_catcher;
++      counts.holdouts += shown && flags.holdout;
++    }
++    /* The setters only mark the sockets: the scene (shadow catcher state, object flags on the
++     * device) follows a change once the object is tagged, as hdCycles tags its own. */
++    if (object->is_modified()) {
++      object->tag_update(scene);
++    }
++  }
++  scene->background->set_lightgroup(background_lightgroup);
++  const uint background_visibility = scene->background->get_visibility();
++  scene->background->set_visibility(background_camera ?
++                                        (background_visibility | PATH_RAY_VISIBILITY_CAMERA) :
++                                        (background_visibility & ~PATH_RAY_VISIBILITY_CAMERA));
++  return counts;
++}
++
++/* ------------------------------------------------------------------------------------------- */
++
++static bool parse_options(int argc, const char **argv, Options &options)
++{
++  vector<string> outputs;
++  string filter_type = "blackman_harris";
++  string denoise_quality = "high";
++  string denoise_device = "auto";
++  string denoise_prefilter = "accurate";
++  string denoise_guides = "albedo-normal";
++  string denoiser = "oidn";
++  float upscale = 1.0f;
++  string bvh_type;
++  bool help = false;
++  ArgParse ap;
++  ap.exit_on_error(false); /* a bad serve request must not end the process */
++  ap.usage("silica-cycles-render --input scene.usda --output KIND=PATH [options]\n"
++           "       silica-cycles-render --serve [--device DEVICE] [--threads N] [--ocio-config PATH] [--bvh static|dynamic]");
++  auto text = [](string *dst) { return [dst](OIIO::cspan<const char *> a) { *dst = a[1]; }; };
++  auto integer = [](int *dst) { return [dst](OIIO::cspan<const char *> a) { *dst = atoi(a[1]); }; };
++  auto real = [](float *dst) { return [dst](OIIO::cspan<const char *> a) { *dst = float(atof(a[1])); }; };
++  ap.arg("--input %s:FILE").help("USD stage to render").action(text(&options.input));
++  ap.arg("--output %s:KIND=PATH")
++      .help("Repeatable. KIND: beauty, denoised (enables OIDN), albedo, normal, depth, position, motion "
++            "(EXR; requires --motion-pass), cryptomatte (objects), cryptomatte_material, "
++            "cryptomatte_asset, lg:<group>. A PATH ending in .pfm gets a PFM (colour channels, "
++            "or depth's one channel; not for Cryptomatte)")
++      .action([&](OIIO::cspan<const char *> a) { outputs.push_back(a[1]); });
++  ap.arg("--denoise-quality %s:QUALITY")
++      .help("OIDN quality for the denoised output: high (default), balanced, fast")
++      .action(text(&denoise_quality));
++  ap.arg("--denoise-device %s:DEVICE")
++      .help("OIDN device: auto (default) or metal allow GPU denoising; cpu uses CPU only")
++      .action(text(&denoise_device));
++  ap.arg("--denoise-prefilter %s:MODE")
++      .help("OIDN guide prefilter: accurate (default), fast, or none (guides used as clean)")
++      .action(text(&denoise_prefilter));
++  ap.arg("--denoise-guides %s:PASSES")
++      .help("OIDN guides: albedo-normal (default) or none for colour only")
++      .action(text(&denoise_guides));
++  ap.arg("--denoiser %s:NAME")
++      .help("Denoiser for the denoised output: oidn (default) or metalfx (temporal; Metal only)")
++      .action(text(&denoiser));
++  ap.arg("--upscale %f:FACTOR", &upscale)
++      .help("With --denoiser metalfx: render at 1/FACTOR resolution and upscale (1.0 to 3.0, default "
++            "1.0); only the denoised output is written");
++  ap.arg("--time %s:TIME")
++      .help("USD time code (default: the stage's default values)")
++      .action([&](OIIO::cspan<const char *> a) { options.time = atof(a[1]); });
++  ap.arg("--shutter %f:FRAMES")
++      .help("Motion blur over [--time + offset, --time + offset + FRAMES] (the stage's time samples); "
++            "0 = none")
++      .action(real(&options.shutter));
++  ap.arg("--shutter-offset %f:FRAMES")
++      .help("Where the shutter opens relative to --time, from -FRAMES to 0: 0 (default) starts on the "
++            "frame, -FRAMES/2 centres the window on it, -FRAMES ends it there")
++      .action(real(&options.shutter_offset));
++  ap.arg("--motion-pass", &options.motion_pass)
++      .help("Sharp render at --time T with motion vectors from T-1 and T+1; requires --time and "
++            "cannot be used with a positive --shutter");
++  ap.arg("--camera %s:PRIM").help("Camera prim (default: render settings, then first camera)").action(text(&options.camera));
++  ap.arg("--width %d:W").help("Image width (default: render settings resolution)").action(integer(&options.width));
++  ap.arg("--height %d:H").help("Image height").action(integer(&options.height));
++  ap.arg("--samples %d:N").help("Samples per pixel (default: cycles:samples or 64)").action(integer(&options.samples));
++  ap.arg("--adaptive-threshold %f:T").help("Adaptive sampling noise threshold, 0 = off").action(real(&options.adaptive_threshold));
++  ap.arg("--max-bounces %d:N").help("Total bounces").action(integer(&options.max_bounces));
++  ap.arg("--diffuse-bounces %d:N").help("Diffuse bounces").action(integer(&options.diffuse_bounces));
++  ap.arg("--glossy-bounces %d:N").help("Glossy bounces").action(integer(&options.glossy_bounces));
++  ap.arg("--transmission-bounces %d:N").help("Transmission bounces").action(integer(&options.transmission_bounces));
++  ap.arg("--volume-bounces %d:N").help("Volume bounces").action(integer(&options.volume_bounces));
++  ap.arg("--clamp-direct %f:V").help("Direct sample clamp, 0 = off").action(real(&options.clamp_direct));
++  ap.arg("--clamp-indirect %f:V").help("Indirect sample clamp, 0 = off").action(real(&options.clamp_indirect));
++  ap.arg("--filter-type %s:TYPE")
++      .help("Pixel filter: box, gaussian, blackman_harris (default)")
++      .action(text(&filter_type));
++  ap.arg("--filter-width %f:PX")
++      .help("Positive pixel filter width (default: 1.5)")
++      .action([&](OIIO::cspan<const char *> a) {
++        char *end = nullptr;
++        const float width = std::strtof(a[1], &end);
++        options.filter_width = (*end == '\0') ? width : 0.0f;
++      });
++  ap.arg("--seed %d:N").help("Sampling seed").action(integer(&options.seed));
++  ap.arg("--time-limit %f:SEC").help("Stop after this many seconds, 0 = off").action(real(&options.time_limit));
++  ap.arg("--cryptomatte-depth %d:N").help("Cryptomatte passes per type (2 ranks each)").action(integer(&options.cryptomatte_depth));
++  ap.arg("--region %d:X0 %d:Y0 %d:X1 %d:Y1")
++      .help("Render only this window (pixels, top-left origin, end exclusive); every EXR keeps the "
++            "full size and is black and transparent outside it")
++      .action([&](OIIO::cspan<const char *> a) {
++        options.region_x0 = atoi(a[1]);
++        options.region_y0 = atoi(a[2]);
++        options.region_x1 = atoi(a[3]);
++        options.region_y1 = atoi(a[4]);
++      });
++  ap.arg("--device %s:DEVICE").help("METAL or CPU (falls back to CPU)").action(text(&options.device));
++  ap.arg("--threads %d:N").help("CPU threads, 0 = all").action(integer(&options.threads));
++  ap.arg("--ocio-config %s:PATH")
++      .help("OpenColorIO config file for Cycles' working colour space (default: built-in Rec.709)")
++      .action(text(&options.ocio_config));
++  ap.arg("--bvh %s:TYPE")
++      .help("BVH type: dynamic (default, Cycles' own; allows refit when topology is unchanged) or static")
++      .action(text(&bvh_type));
++  ap.arg("--transparent", &options.transparent).help("Transparent background even with a dome light");
++  ap.arg("--opaque", &options.opaque).help("Opaque background even without a dome light");
++  ap.arg("--stats %s:FILE").help("Write render statistics as JSON").action(text(&options.stats_path));
++  ap.arg("--quiet", &options.quiet).help("Only print errors");
++  ap.arg("--serve", &options.serve).help("Keep the session and render the requests read from stdin");
++  ap.arg("--fresh", &options.fresh).help("Serve request: populate the scene anew instead of updating it");
++  ap.arg("--help", &help).help("Print help");
++  if (ap.parse_args(argc, argv) < 0) {
++    fprintf(stderr, "%s\n", ap.geterror().c_str());
++    ap.print_help();
++    return false;
++  }
++  if (help || (!options.serve && (options.input.empty() || outputs.empty()))) {
++    ap.print_help();
++    return false;
++  }
++  if (filter_type == "box") {
++    options.filter_type = FILTER_BOX;
++  }
++  else if (filter_type == "gaussian") {
++    options.filter_type = FILTER_GAUSSIAN;
++  }
++  else if (filter_type != "blackman_harris") {
++    fprintf(stderr, "silica-cycles-render: unknown --filter-type '%s'\n", filter_type.c_str());
++    return false;
++  }
++  if (!(options.filter_width > 0.0f) || !std::isfinite(options.filter_width)) {
++    fprintf(stderr, "silica-cycles-render: --filter-width must be finite and greater than 0\n");
++    return false;
++  }
++  if (denoise_quality == "balanced") {
++    options.denoise_quality = DENOISER_QUALITY_BALANCED;
++  }
++  else if (denoise_quality == "fast") {
++    options.denoise_quality = DENOISER_QUALITY_FAST;
++  }
++  else if (denoise_quality != "high") {
++    fprintf(stderr, "silica-cycles-render: unknown --denoise-quality '%s'\n", denoise_quality.c_str());
++    return false;
++  }
++  if (denoise_device != "auto" && denoise_device != "metal" && denoise_device != "cpu") {
++    fprintf(stderr, "silica-cycles-render: unknown --denoise-device '%s'\n", denoise_device.c_str());
++    return false;
++  }
++  options.denoise_use_gpu = denoise_device != "cpu";
++  if (denoise_prefilter == "fast") {
++    options.denoise_prefilter = DENOISER_PREFILTER_FAST;
++  }
++  else if (denoise_prefilter == "none") {
++    options.denoise_prefilter = DENOISER_PREFILTER_NONE;
++  }
++  else if (denoise_prefilter != "accurate") {
++    fprintf(stderr, "silica-cycles-render: unknown --denoise-prefilter '%s'\n", denoise_prefilter.c_str());
++    return false;
++  }
++  if (denoise_guides == "none") {
++    options.denoise_guides = DENOISER_PASS_NONE;
++  }
++  else if (denoise_guides != "albedo-normal") {
++    fprintf(stderr, "silica-cycles-render: unknown --denoise-guides '%s'\n", denoise_guides.c_str());
++    return false;
++  }
++  if (denoiser == "oidn") {
++    options.denoiser_type = DENOISER_OPENIMAGEDENOISE;
++  }
++  else if (denoiser == "metalfx") {
++    options.denoiser_type = DENOISER_METALFX;
++  }
++  else {
++    fprintf(stderr, "silica-cycles-render: unknown --denoiser '%s'\n", denoiser.c_str());
++    return false;
++  }
++  if (!(upscale >= 1.0f && upscale <= 3.0f)) {
++    fprintf(stderr, "silica-cycles-render: --upscale must be between 1 and 3\n");
++    return false;
++  }
++  if (upscale > 1.0f && options.denoiser_type != DENOISER_METALFX) {
++    fprintf(stderr, "silica-cycles-render: --upscale needs --denoiser metalfx\n");
++    return false;
++  }
++  options.upscale_factor = upscale;
++  if (!bvh_type.empty()) {
++    if (bvh_type == "dynamic") {
++      options.bvh_type = BVH_TYPE_DYNAMIC;
++    }
++    else if (bvh_type == "static") {
++      options.bvh_type = BVH_TYPE_STATIC;
++    }
++    else {
++      fprintf(stderr, "silica-cycles-render: unknown --bvh '%s'\n", bvh_type.c_str());
++      return false;
++    }
++  }
++  for (const string &spec : outputs) {
++    const size_t eq = spec.find('=');
++    if (eq == string::npos || eq == 0 || eq + 1 == spec.size()) {
++      fprintf(stderr, "silica-cycles-render: --output needs KIND=PATH, got %s\n", spec.c_str());
++      return false;
++    }
++    const Output output = {spec.substr(0, eq), spec.substr(eq + 1)};
++    if (is_pfm(output.path) && output.kind.rfind("cryptomatte", 0) == 0) {
++      fprintf(stderr, "silica-cycles-render: %s needs an EXR path\n", spec.c_str());
++      return false;
++    }
++    if (options.upscale_factor > 1.0f && output.kind != "denoised") {
++      /* The other passes stay at the lower render resolution. */
++      fprintf(stderr, "silica-cycles-render: --upscale writes only the denoised output, got %s\n",
++              spec.c_str());
++      return false;
++    }
++    options.outputs.push_back(output);
++  }
++  return true;
++}
++
++static bool select_device(const Options &options, SessionParams &params)
++{
++  const DeviceType wanted = Device::type_from_string(options.device.c_str());
++  for (const DeviceType type : {wanted, DEVICE_CPU}) {
++    for (const DeviceInfo &info : Device::available_devices(DEVICE_MASK(type))) {
++      if (info.meets_driver_requirement) {
++        params.device = info;
++        if (type != wanted) {
++          fprintf(stderr, "silica-cycles-render: %s not available, using %s\n", options.device.c_str(),
++                  info.description.c_str());
++        }
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++/* Include the OIDN options when its passes are needed, so Film rebuilds the automatic guides. */
++static string pass_signature(const Options &options)
++{
++  string signature = string_printf("%d", max(1, options.cryptomatte_depth));
++  for (const Output &o : options.outputs) {
++    signature += "|" + o.kind;
++    if (o.kind == "denoised") {
++      signature += string_printf(":%d:%d:%d:%d", options.denoise_quality,
++                                 options.denoise_prefilter, options.denoise_guides,
++                                 int(options.denoise_use_gpu));
++      if (options.denoiser_type != DENOISER_OPENIMAGEDENOISE) {
++        signature += string_printf(":%d:%g", options.denoiser_type, options.upscale_factor);
++      }
++    }
++  }
++  return signature;
++}
++
++/* The outputs of the requested kinds; with create, also their Cycles passes. Returns false for an
++ * unknown kind. */
++static bool add_passes(Scene *scene, const Options &options, vector<PassOutput> &outputs, bool &denoise,
++                       const bool create)
++{
++  auto add_pass = [&](const PassType type, const string &name, const PassMode mode, const string &group) {
++    if (!create) {
++      return;
++    }
++    Pass *pass = scene->create_node<Pass>();
++    pass->set_type(type);
++    pass->set_name(ustring(name));
++    pass->set_mode(mode);
++    if (!group.empty()) {
++      pass->set_lightgroup(ustring(group));
++    }
++  };
++  int crypto = 0;
++  denoise = false;
++  add_pass(PASS_COMBINED, "combined", PassMode::NOISY, "");
++  for (const Output &o : options.outputs) {
++    if (o.kind == "cryptomatte") {
++      crypto |= CRYPT_OBJECT;
++    }
++    else if (o.kind == "cryptomatte_material") {
++      crypto |= CRYPT_MATERIAL;
++    }
++    else if (o.kind == "cryptomatte_asset") {
++      crypto |= CRYPT_ASSET;
++    }
++    else if (o.kind == "denoised") {
++      denoise = true;
++    }
++  }
++  /* Cryptomatte passes must follow the kernel's order: object, material, asset. */
++  const int depth = max(1, options.cryptomatte_depth);
++  const struct {
++    int flag;
++    const char *kind, *pass, *layer;
++  } crypto_types[] = {{CRYPT_OBJECT, "cryptomatte", "CryptoObject", "Cryptomatte"},
++                      {CRYPT_MATERIAL, "cryptomatte_material", "CryptoMaterial", "CryptoMaterial"},
++                      {CRYPT_ASSET, "cryptomatte_asset", "CryptoAsset", "CryptoAsset"}};
++  for (const auto &type : crypto_types) {
++    if (crypto & type.flag) {
++      for (int p = 0; p < depth; p++) {
++        add_pass(PASS_CRYPTOMATTE, string_printf("%s%02d", type.pass, p), PassMode::NOISY, "");
++      }
++    }
++  }
++  scene->film->set_cryptomatte_passes(CryptomatteType(crypto));
++  scene->film->set_cryptomatte_depth(depth);
++
++  for (const Output &o : options.outputs) {
++    PassOutput out;
++    out.path = o.path;
++    if (o.kind == "beauty") {
++      out.pass_name = "combined";
++      out.channels = {"R", "G", "B", "A"};
++      out.is_color = true;
++    }
++    else if (o.kind == "denoised") {
++      add_pass(PASS_COMBINED, "combined_denoised", PassMode::DENOISED, "");
++      out.pass_name = "combined_denoised";
++      out.denoiser = options.denoiser_type;
++      out.upscaled = options.upscale_factor > 1.0f;
++      out.channels = {"R", "G", "B", "A"};
++      out.denoised = true;
++      out.is_color = true;
++    }
++    else if (o.kind == "albedo") {
++      add_pass(PASS_DENOISING_ALBEDO, "albedo", PassMode::NOISY, "");
++      out.pass_name = "albedo";
++      out.components = 3;
++      out.channels = {"R", "G", "B"};
++      out.is_color = true;
++    }
++    else if (o.kind == "normal") {
++      add_pass(PASS_NORMAL, "normal", PassMode::NOISY, "");
++      out.pass_name = "normal";
++      out.components = 3;
++      out.channels = {"R", "G", "B"};
++    }
++    else if (o.kind == "depth") {
++      add_pass(PASS_DEPTH, "depth", PassMode::NOISY, "");
++      out.pass_name = "depth";
++      out.components = 1;
++      out.channels = {"Z"};
++    }
++    else if (o.kind == "position") {
++      add_pass(PASS_POSITION, "position", PassMode::NOISY, "");
++      out.pass_name = "position";
++      out.components = 3;
++      out.channels = {"X", "Y", "Z"};
++    }
++    else if (o.kind == "motion") {
++      /* Film adds the weight pass used to average the vectors over samples. */
++      add_pass(PASS_MOTION, "motion", PassMode::NOISY, "");
++      out.pass_name = "motion";
++      out.channels = {"forward.u", "forward.v", "backward.u", "backward.v"};
++    }
++    else if (o.kind.rfind("lg:", 0) == 0 && o.kind.size() > 3) {
++      const string group = o.kind.substr(3);
++      add_pass(PASS_COMBINED, "lg_" + group, PassMode::NOISY, group);
++      out.pass_name = "lg_" + group;
++      out.components = 3;
++      out.channels = {"R", "G", "B"};
++      out.is_color = true;
++    }
++    else {
++      bool found = false;
++      for (const auto &type : crypto_types) {
++        if (o.kind == type.kind) {
++          out.pass_name = type.pass;
++          out.crypto_layer = type.layer;
++          out.crypto_passes = depth;
++          for (int p = 0; p < depth; p++) {
++            for (const char *c : {"R", "G", "B", "A"}) {
++              out.channels.push_back(string_printf("%s%02d.%s", type.layer, p, c));
++            }
++          }
++          found = true;
++        }
++      }
++      if (!found) {
++        fprintf(stderr, "silica-cycles-render: unknown output kind %s\n", o.kind.c_str());
++        return false;
++      }
++    }
++    outputs.push_back(out);
++  }
++  return true;
++}
++
++/* Modification time and size of a file, or {-1, -1} when it does not exist. */
++static std::pair<long long, long long> file_stamp(const string &path)
++{
++  struct stat st;
++  if (stat(path.c_str(), &st) != 0) {
++    return {-1, -1};
++  }
++  return {(long long)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec,
++          (long long)st.st_size};
++}
++
++/* The folder of a stage file with symbolic links resolved (macOS' /var is /private/var), or
++ * empty when it does not exist. */
++static string stage_folder(const string &path)
++{
++  return TfRealPath(TfGetPathName(TfAbsPath(path)));
++}
++
++/* ------------------------------------------------------------------------------------------- */
++/* Renderer: a Cycles session and the hdCycles scene populated from a stage. A single render
++ * builds it for one frame; serve mode keeps it and updates it for the next request. */
++
++/* Route link edits through legacy Hydra's dirty bits to geometry and its instancer dependents. */
++class LinkDirtySceneIndex final : public HdSingleInputFilteringSceneIndexBase {
++ public:
++  static HdSceneIndexBaseRefPtr New(const HdSceneIndexBaseRefPtr &input)
++  {
++    return TfCreateRefPtr(new LinkDirtySceneIndex(input));
++  }
++
++  HdSceneIndexPrim GetPrim(const SdfPath &path) const override
++  {
++    return _GetInputSceneIndex()->GetPrim(path);
++  }
++
++  SdfPathVector GetChildPrimPaths(const SdfPath &path) const override
++  {
++    return _GetInputSceneIndex()->GetChildPrimPaths(path);
++  }
++
++ private:
++  explicit LinkDirtySceneIndex(const HdSceneIndexBaseRefPtr &input)
++      : HdSingleInputFilteringSceneIndexBase(input)
++  {
++  }
++
++  void _PrimsAdded(const HdSceneIndexBase &,
++                   const HdSceneIndexObserver::AddedPrimEntries &entries) override
++  {
++    _SendPrimsAdded(entries);
++  }
++
++  void _PrimsRemoved(const HdSceneIndexBase &,
++                     const HdSceneIndexObserver::RemovedPrimEntries &entries) override
++  {
++    _SendPrimsRemoved(entries);
++  }
++
++  void _PrimsDirtied(const HdSceneIndexBase &,
++                     const HdSceneIndexObserver::DirtiedPrimEntries &entries) override
++  {
++    const auto collections = HdCollectionsSchema::GetDefaultLocator();
++    const auto light = collections.Append(HdTokens->lightLink);
++    const auto shadow = collections.Append(HdTokens->shadowLink);
++    const auto categories = HdCategoriesSchema::GetDefaultLocator();
++    const auto instanceCategories = HdInstanceCategoriesSchema::GetDefaultLocator();
++    HdSceneIndexObserver::DirtiedPrimEntries dirtied = entries;
++    for (auto &entry : dirtied) {
++      const bool collectionChanged = entry.dirtyLocators.Intersects(light) ||
++                                     entry.dirtyLocators.Intersects(shadow);
++      const bool categoriesChanged = entry.dirtyLocators.Intersects(categories) ||
++                                     entry.dirtyLocators.Intersects(instanceCategories);
++      if (!collectionChanged && !categoriesChanged) {
++        continue;
++      }
++      const TfToken type = GetPrim(entry.primPath).primType;
++      if (type == HdPrimTypeTokens->mesh && collectionChanged) {
++        /* Mesh emitters read their collection expressions during geometry sync. */
++        entry.dirtyLocators.insert(categories);
++      }
++      else if (type == HdPrimTypeTokens->instancer && categoriesChanged) {
++        entry.dirtyLocators.insert(HdInstancerTopologySchema::GetDefaultLocator());
++      }
++    }
++    _SendPrimsDirtied(dirtied);
++  }
++};
++
++struct RenderResult {
++  int code = 0; /* the single render's exit code: 2 arguments, 3 scene/camera/device, 4 render, 5 outputs */
++  string error;
++  bool cancelled = false;
++  bool updated = false; /* the open scene was updated in place, not populated anew */
++  string stage_update_path = "open"; /* "time_step", "transfer_content", or "open" */
++  string device;
++  int width = 0, height = 0, samples = 0;
++  int written = 0, requested = 0;
++  /* Objects the object primvars change: fewer rays, shadow catchers, holdouts. */
++  int ray_visibility = 0, shadow_catchers = 0, holdouts = 0;
++  /* Seconds: session (device) creation, stage open or update, hdCycles sync and camera, Cycles
++   * scene settings, the render (start to finish: scene device update, kernels, path tracing,
++   * denoise, outputs), BVH build/refit, path tracing, denoise, and output writing. */
++  double session = 0.0, load = 0.0, sync = 0.0, setup = 0.0, render = 0.0, bvh = 0.0,
++         path_trace = 0.0, denoise = 0.0, output = 0.0;
++};
++
++class Renderer {
++ public:
++  explicit Renderer(const bool persistent) : persistent_(persistent) {}
++  ~Renderer()
++  {
++    release();
++  }
++  Renderer(const Renderer &) = delete;
++  Renderer &operator=(const Renderer &) = delete;
++
++  RenderResult render(const Options &options, long id = 0);
++
++  /* Thread-safe: request id never starts, or stops now if it renders. */
++  void cancel(long id);
++  void cancel_current();
++
++  /* The session for the options' device and threads; a different one replaces it. */
++  bool create_session(const Options &options, string &error, double *seconds = nullptr);
++
++  string device_description() const
++  {
++    return device_.description;
++  }
++
++  bool device_failed() const
++  {
++    return session_ && session_->device && session_->device->have_error();
++  }
++
++ private:
++  bool updatable(const Options &options) const;
++  bool open_stage(const Options &options, string &error);
++  bool update_stage(const Options &options, bool &reopen, string &error);
++  void build_render_index(UsdTimeCode time);
++  void sync();
++  void record_layers();
++  bool layers_changed() const;
++  void release_scene();
++  void release();
++
++  const bool persistent_;
++
++  unique_ptr<DriverSession> session_;
++  DeviceInfo device_;
++  int threads_ = -1;
++  BVHType bvh_type_ = BVH_TYPE_DYNAMIC;
++  /* Values a request may leave unset, from a new session: what a single render starts from. */
++  struct {
++    int max_bounce = 0, max_diffuse_bounce = 0, max_glossy_bounce = 0, max_transmission_bounce = 0,
++        max_volume_bounce = 0;
++    float aperturesize = 0.0f, focaldistance = 0.0f;
++  } defaults_;
++
++  UsdStageRefPtr stage_;
++  string stage_path_; /* real path of the open stage file */
++  std::pair<long long, long long> stage_stamp_ = {-1, -1};
++  string stage_folder_; /* real path of the open stage's folder */
++  double meters_per_unit_ = 0.0;
++  TfToken up_axis_;
++  std::map<string, std::pair<long long, long long>> layer_stamps_; /* used layers but the root */
++  UsdTimeCode time_ = UsdTimeCode::Default();
++  float shutter_ = 0.0f; /* the open scene's: prims sample the shutter when they sync */
++  float shutter_offset_ = 0.0f;
++  bool motion_pass_ = false;
++  unique_ptr<HD_CYCLES_NS::HdCyclesDelegate> delegate_;
++  unique_ptr<HdRenderIndex> render_index_;
++  UsdImagingStageSceneIndexRefPtr stage_si_;
++  HdRprimCollection collection_;
++  string passes_;         /* pass_signature of the passes in the scene */
++  bool populated_ = false; /* the session's scene was populated from a stage */
++  size_t populated_shaders_ = 0; /* scene->shaders after the populate */
++
++  std::mutex cancel_mutex_;
++  std::set<long> cancelled_;
++  long current_ = -1;
++  bool rendering_ = false;
++  std::atomic<bool> stop_outputs_{false};
++  SessionParams render_params_;
++  BufferParams render_buffer_;
++};
++
++/* Shaders added in place (materials replaced or removed and added) before a new scene. */
++static constexpr size_t kMaxLeftOverShaders = 64;
++
++static const SdfPath &task_path()
++{
++  static const SdfPath path("/_silicaCyclesRender/DummyHdTask");
++  return path;
++}
++
++bool Renderer::create_session(const Options &options, string &error, double *seconds)
++{
++  const double start = time_dt();
++  SessionParams params;
++  if (!select_device(options, params)) {
++    error = "no render device available";
++    return false;
++  }
++  if (session_ && params.device == device_ && options.threads == threads_ &&
++      options.bvh_type == bvh_type_)
++  {
++    return true;
++  }
++  release();
++  params.background = true;
++  params.use_auto_tile = false; /* multi-tile output never reaches the output driver */
++  params.threads = options.threads;
++  /* Denoise on the render device (Cycles falls back to CPU OIDN when it has no GPU OIDN). The
++   * default DeviceInfo is a CPU device, which Session would create apart and always denoise on. */
++  params.denoise_device = params.device;
++  SceneParams scene_params;
++  scene_params.background = true;
++  scene_params.bvh_type = options.bvh_type;
++  session_ = make_unique<DriverSession>(params, scene_params);
++  device_ = params.device;
++  threads_ = options.threads;
++  bvh_type_ = options.bvh_type;
++
++  Scene *scene = session_->scene.get();
++  defaults_.max_bounce = scene->integrator->get_max_bounce();
++  defaults_.max_diffuse_bounce = scene->integrator->get_max_diffuse_bounce();
++  defaults_.max_glossy_bounce = scene->integrator->get_max_glossy_bounce();
++  defaults_.max_transmission_bounce = scene->integrator->get_max_transmission_bounce();
++  defaults_.max_volume_bounce = scene->integrator->get_max_volume_bounce();
++  defaults_.aperturesize = scene->camera->get_aperturesize();
++  defaults_.focaldistance = scene->camera->get_focaldistance();
++  if (seconds) {
++    *seconds = time_dt() - start;
++  }
++  return true;
++}
++
++void Renderer::release_scene()
++{
++  /* Prims first (they queue their nodes for deletion), then the delegate (it deletes them). */
++  render_index_.reset();
++  delegate_.reset();
++  stage_si_ = UsdImagingStageSceneIndexRefPtr();
++  stage_ = UsdStageRefPtr();
++  stage_path_.clear();
++  stage_stamp_ = {-1, -1};
++  stage_folder_.clear();
++  layer_stamps_.clear();
++}
++
++void Renderer::release()
++{
++  release_scene();
++  session_.reset();
++  passes_.clear();
++  populated_ = false;
++}
++
++void Renderer::record_layers()
++{
++  layer_stamps_.clear();
++  const SdfLayerHandle root = stage_->GetRootLayer();
++  for (const SdfLayerHandle &layer : stage_->GetUsedLayers()) {
++    if (layer == root || layer->IsAnonymous() || layer->GetRealPath().empty()) {
++      continue;
++    }
++    layer_stamps_[layer->GetRealPath()] = file_stamp(layer->GetRealPath());
++  }
++}
++
++bool Renderer::layers_changed() const
++{
++  for (const auto &[path, stamp] : layer_stamps_) {
++    if (file_stamp(path) != stamp) {
++      return true;
++    }
++  }
++  return false;
++}
++
++/* The open scene can take the request's stage in place: same folder (relative asset paths resolve
++ * the same), no layer it uses changed on disk, no --fresh. Shaders of removed materials stay in
++ * the scene (Cycles never deletes them): the material Cryptomatte manifest lists every shader, so
++ * it is only written from a new scene, and many left-over shaders start one too. */
++bool Renderer::updatable(const Options &options) const
++{
++  if (!persistent_ || !stage_ || !render_index_ || options.fresh) {
++    return false;
++  }
++  for (const Output &o : options.outputs) {
++    if (o.kind == "cryptomatte_material") {
++      return false;
++    }
++  }
++  if (session_->scene->shaders.size() > populated_shaders_ + kMaxLeftOverShaders) {
++    return false;
++  }
++  const string folder = stage_folder(options.input);
++  if (folder.empty() || folder != stage_folder_) {
++    return false;
++  }
++  if (motion_shutter(options) != shutter_ || options.motion_pass != motion_pass_ ||
++      (shutter_ > 0.0f && options.shutter_offset != shutter_offset_))
++  {
++    return false;
++  }
++  return !layers_changed();
++}
++
++bool Renderer::open_stage(const Options &options, string &error)
++{
++  release_scene();
++  stage_ = UsdStage::Open(options.input);
++  if (!stage_) {
++    error = string_printf("cannot open %s", options.input.c_str());
++    return false;
++  }
++  stage_path_ = TfRealPath(TfAbsPath(options.input));
++  stage_stamp_ = stage_path_.empty() ? std::pair<long long, long long>{-1, -1} :
++                                       file_stamp(stage_path_);
++  stage_folder_ = stage_folder(options.input);
++  meters_per_unit_ = UsdGeomGetStageMetersPerUnit(stage_);
++  up_axis_ = UsdGeomGetStageUpAxis(stage_);
++  record_layers();
++  return true;
++}
++
++/* The new root layer's content goes into the open root layer. Layers are detached in serve mode,
++ * so the change is diffed spec by spec and USD reports only what differs. */
++bool Renderer::update_stage(const Options &options, bool &reopen, string &error)
++{
++  const SdfLayerRefPtr incoming = SdfLayer::OpenAsAnonymous(options.input);
++  if (!incoming) {
++    error = string_printf("cannot open %s", options.input.c_str());
++    return false;
++  }
++  stage_->GetRootLayer()->TransferContent(incoming);
++  /* hdCycles reads the units only when its delegate is made. */
++  reopen = UsdGeomGetStageMetersPerUnit(stage_) != meters_per_unit_ ||
++           UsdGeomGetStageUpAxis(stage_) != up_axis_;
++  if (!reopen) {
++    stage_path_ = TfRealPath(TfAbsPath(options.input));
++    stage_stamp_ = stage_path_.empty() ? std::pair<long long, long long>{-1, -1} :
++                                         file_stamp(stage_path_);
++    record_layers();
++  }
++  return true;
++}
++
++void Renderer::build_render_index(const UsdTimeCode time)
++{
++  const SdfPath root_path = SdfPath::AbsoluteRootPath();
++
++  HdRenderSettingsMap settings_map;
++  settings_map.insert(std::make_pair(HD_CYCLES_NS::HdCyclesRenderSettingsTokens->stageMetersPerUnit,
++                                     VtValue(meters_per_unit_)));
++  settings_map.insert(std::make_pair(HD_CYCLES_NS::HdCyclesRenderSettingsTokens->stageUpAxis,
++                                     VtValue(up_axis_)));
++  /* Motion blur opens at the stage time plus the shutter offset. A vector pass samples a frame on
++   * either side. */
++  const double shutter = double(std::max(0.0f, shutter_));
++  const double shutter_open = motion_pass_ ? -1.0 : (shutter > 0.0 ? double(shutter_offset_) : 0.0);
++  const double shutter_close = motion_pass_ ? 1.0 : shutter_open + shutter;
++  settings_map.insert(std::make_pair(HD_CYCLES_NS::HdCyclesRenderSettingsTokens->shutterOpen,
++                                     VtValue(shutter_open)));
++  settings_map.insert(std::make_pair(HD_CYCLES_NS::HdCyclesRenderSettingsTokens->shutterClose,
++                                     VtValue(shutter_close)));
++  settings_map.insert(std::make_pair(HD_CYCLES_NS::HdCyclesRenderSettingsTokens->motionPass,
++                                     VtValue(motion_pass_)));
++  /* A single render keeps the nodes when its index goes; a kept scene deletes the nodes of
++   * removed prims. */
++  delegate_ = make_unique<HD_CYCLES_NS::HdCyclesDelegate>(settings_map, session_.get(), !persistent_);
++  render_index_.reset(HdRenderIndex::New(delegate_.get(), {}));
++
++  /* USD's own chain (as UsdImagingGLEngine builds it): native instancing and point instancers
++   * are propagated, xforms and visibility flattened. Draw modes are a viewport feature, so the
++   * final render always shows the real geometry. Then the filters a renderer adds itself:
++   * computed primvars pruned, material bindings resolved, NURBS curves and patches turned into
++   * basis curves and meshes (hdCycles has no NURBS prims). Implicit surfaces (UsdGeom Sphere,
++   * Cube, Cone, Cylinder, Capsule, Plane) become meshes first, as Storm's plugin does: hdCycles
++   * has no such rprims and dropped them, and the mesh-light filter below looks for meshes. */
++  UsdImagingCreateSceneIndicesInfo create_info;
++  create_info.addDrawModeSceneIndex = false;
++  const UsdImagingSceneIndices scene_indices = UsdImagingCreateSceneIndices(create_info);
++  stage_si_ = scene_indices.stageSceneIndex;
++  const HdDataSourceBaseHandle to_mesh = HdRetainedTypedSampledDataSource<TfToken>::New(
++      HdsiImplicitSurfaceSceneIndexTokens->toMesh);
++  HdSceneIndexBaseRefPtr filtered = HdsiImplicitSurfaceSceneIndex::New(
++      scene_indices.finalSceneIndex,
++      HdRetainedContainerDataSource::New(HdPrimTypeTokens->sphere,
++                                         to_mesh,
++                                         HdPrimTypeTokens->cube,
++                                         to_mesh,
++                                         HdPrimTypeTokens->cone,
++                                         to_mesh,
++                                         HdPrimTypeTokens->cylinder,
++                                         to_mesh,
++                                         HdPrimTypeTokens->capsule,
++                                         to_mesh,
++                                         HdPrimTypeTokens->plane,
++                                         to_mesh));
++  filtered = HdsiLightLinkingSceneIndex::New(filtered, nullptr);
++  filtered = LinkDirtySceneIndex::New(filtered);
++  filtered = HdSiExtComputationPrimvarPruningSceneIndex::New(filtered);
++  filtered = UsdImagingMaterialBindingsResolvingSceneIndex::New(filtered, nullptr);
++  filtered = HdsiNurbsApproximatingSceneIndex::New(filtered);
++
++  collection_ = HdRprimCollection(HdTokens->geometry, HdReprSelector(HdReprTokens->smoothHull));
++  collection_.SetRootPath(root_path);
++  const TfTokenVector render_tags = {HdRenderTagTokens->geometry, HdRenderTagTokens->render};
++  HdContainerDataSourceHandle task_ds =
++      HdLegacyTaskSchema::Builder()
++          .SetFactory(HdRetainedTypedSampledDataSource<HdLegacyTaskFactorySharedPtr>::New(
++              HdMakeLegacyTaskFactory<DummyHdTask>()))
++          .SetCollection(HdRetainedTypedSampledDataSource<HdRprimCollection>::New(collection_))
++          .SetRenderTags(HdRetainedTypedSampledDataSource<TfTokenVector>::New(render_tags))
++          .Build();
++  HdRetainedSceneIndexRefPtr task_si = HdRetainedSceneIndex::New();
++  task_si->AddPrims(
++      {{task_path(),
++        HdPrimTypeTokens->task,
++        HdRetainedContainerDataSource::New(HdLegacyTaskSchema::GetSchemaToken(), task_ds)}});
++  HdMergingSceneIndexRefPtr merging_si = HdMergingSceneIndex::New();
++  merging_si->AddInputScene(filtered, root_path);
++  merging_si->AddInputScene(task_si, root_path);
++  render_index_->InsertSceneIndex(merging_si, root_path, false);
++  /* The linking filter builds its collection cache from the initial prim-added notices. */
++  stage_si_->SetStage(stage_);
++  stage_si_->SetTime(time);
++  time_ = time;
++  stage_si_->ApplyPendingUpdates();
++  sync();
++  populated_ = true;
++  populated_shaders_ = session_->scene->shaders.size();
++}
++
++/* Sync the dirty prims into the Cycles scene. */
++void Renderer::sync()
++{
++  render_index_->EnqueueCollectionToSync(collection_);
++  HdTaskContext task_context;
++  HdTaskSharedPtrVector tasks;
++  if (HdTaskSharedPtr const &task = render_index_->GetTask(task_path())) {
++    tasks.push_back(task);
++  }
++  render_index_->SyncAll(&tasks, &task_context);
++  delegate_->CommitResources(&render_index_->GetChangeTracker());
++}
++
++void Renderer::cancel(const long id)
++{
++  const std::lock_guard<std::mutex> lock(cancel_mutex_);
++  if (!cancelled_.insert(id).second || id != current_ || !rendering_) {
++    return;
++  }
++  stop_outputs_ = true;
++  session_->progress.set_cancel("Cancelled");
++  /* Session::cancel() would also cancel the device, which ends its kernel compilation for good
++   * (MetalDevice::cancel drops the device ID); a reset stops the path tracing as well. */
++  session_->reset(render_params_, render_buffer_);
++}
++
++void Renderer::cancel_current()
++{
++  long id;
++  {
++    const std::lock_guard<std::mutex> lock(cancel_mutex_);
++    id = current_;
++  }
++  if (id >= 0) {
++    cancel(id);
++  }
++}
++
++RenderResult Renderer::render(const Options &options, const long id)
++{
++  RenderResult result;
++  result.requested = int(options.outputs.size());
++  {
++    const std::lock_guard<std::mutex> lock(cancel_mutex_);
++    current_ = id;
++    rendering_ = false;
++    stop_outputs_ = false;
++  }
++  /* Ends the request: forgets its cancellation and those of earlier ones. */
++  struct Finish {
++    Renderer *renderer;
++    long id;
++    ~Finish()
++    {
++      const std::lock_guard<std::mutex> lock(renderer->cancel_mutex_);
++      renderer->current_ = -1;
++      renderer->rendering_ = false;
++      renderer->cancelled_.erase(renderer->cancelled_.begin(), renderer->cancelled_.upper_bound(id));
++    }
++  } finish{this, id};
++  const auto fail = [&result](const int code, const string &message) {
++    result.code = code;
++    result.error = message;
++    return result;
++  };
++  const auto cancelled = [this, id] {
++    const std::lock_guard<std::mutex> lock(cancel_mutex_);
++    return cancelled_.count(id) != 0;
++  };
++  if (cancelled()) {
++    result.cancelled = true;
++    return result;
++  }
++
++  if (options.motion_pass && std::isnan(options.time)) {
++    return fail(2, "--motion-pass requires --time");
++  }
++  if (options.motion_pass && options.shutter > 0.0f) {
++    return fail(2, "--motion-pass cannot be used with a positive --shutter");
++  }
++  if (options.shutter_offset > 0.0f || (options.shutter > 0.0f && options.shutter_offset < -options.shutter)) {
++    return fail(2, "--shutter-offset must be between -shutter and 0");
++  }
++  for (const Output &output : options.outputs) {
++    if (output.kind == "motion") {
++      if (!options.motion_pass) {
++        return fail(2, "--output motion requires --motion-pass");
++      }
++      if (is_pfm(output.path)) {
++        return fail(2, "--output motion needs an EXR path");
++      }
++    }
++  }
++
++  string error;
++  if (!create_session(options, error, &result.session)) {
++    return fail(3, error);
++  }
++  double t = time_dt();
++
++  const UsdTimeCode time = std::isnan(options.time) ? UsdTimeCode::Default() : UsdTimeCode(options.time);
++  /* The stage: updated in place when it follows the open one, else opened anew. A request for
++   * the already-open stage with an unchanged file stamp and a different --time steps time only. */
++  result.updated = updatable(options);
++  if (result.updated) {
++    const string input_path = TfRealPath(TfAbsPath(options.input));
++    const auto input_stamp = input_path.empty() ? std::pair<long long, long long>{-1, -1} :
++                                                  file_stamp(input_path);
++    const bool time_step = !input_path.empty() && input_path == stage_path_ &&
++                           input_stamp.first >= 0 && input_stamp == stage_stamp_ && time != time_;
++    if (time_step) {
++      result.stage_update_path = "time_step";
++    }
++    else {
++      bool reopen = false;
++      if (!update_stage(options, reopen, error)) {
++        return fail(3, error);
++      }
++      result.updated = !reopen;
++      if (result.updated) {
++        result.stage_update_path = "transfer_content";
++      }
++    }
++  }
++  if (!result.updated) {
++    result.stage_update_path = "open";
++    if (populated_) {
++      /* Cycles never deletes shaders (Scene::delete_nodes only drops their users), so the images
++       * of the old scene stay loaded and a changed file on disk would not be read again: a scene
++       * populated anew gets a new session (about 0.3 s: the new Metal device sets up its kernels
++       * again). Edits in place keep the session. */
++      const double s = time_dt();
++      release();
++      if (!create_session(options, error)) {
++        return fail(3, error);
++      }
++      result.session = time_dt() - s;
++      t = time_dt();
++    }
++    if (!open_stage(options, error)) {
++      return fail(3, error);
++    }
++  }
++  if (cancelled()) { /* came while the stage loaded */
++    result.cancelled = true;
++    return result;
++  }
++  Scene *scene = session_->scene.get();
++  result.device = device_.description;
++  const StageInfo info = read_stage_info(stage_, options);
++  if (info.camera.IsEmpty()) {
++    return fail(3, string_printf("no camera in %s", options.input.c_str()));
++  }
++  const int width = options.width > 0 ? options.width : (info.width > 0 ? info.width : 1280);
++  const int height = options.height > 0 ? options.height : (info.height > 0 ? info.height : 720);
++  result.width = width;
++  result.height = height;
++  result.load = time_dt() - t;
++  t = time_dt();
++
++  /* Size first: ApplyCameraSettings conforms the camera window to it. */
++  scene->camera->set_full_width(width);
++  scene->camera->set_full_height(height);
++  if (result.updated) {
++    if (time != time_) {
++      stage_si_->SetTime(time);
++      time_ = time;
++    }
++    stage_si_->ApplyPendingUpdates();
++    sync();
++  }
++  else {
++    shutter_ = motion_shutter(options);
++    shutter_offset_ = options.shutter_offset;
++    motion_pass_ = options.motion_pass;
++    build_render_index(time);
++  }
++  HdSprim *sprim = render_index_->GetSprim(HdPrimTypeTokens->camera, info.camera);
++  auto *camera = dynamic_cast<HD_CYCLES_NS::HdCyclesCamera *>(sprim);
++  if (!camera) {
++    return fail(3, string_printf("camera %s not found", info.camera.GetText()));
++  }
++  result.sync = time_dt() - t;
++  if (cancelled()) { /* came while hdCycles synced */
++    result.cancelled = true;
++    return result;
++  }
++  t = time_dt();
++
++  const ObjectCounts counts = name_objects(scene, info);
++  result.ray_visibility = counts.ray_visibility;
++  result.shadow_catchers = counts.shadow_catchers;
++  result.holdouts = counts.holdouts;
++
++  Integrator *integrator = scene->integrator;
++  integrator->set_seed(options.seed);
++  integrator->set_use_adaptive_sampling(options.adaptive_threshold > 0.0f);
++  integrator->set_adaptive_threshold(options.adaptive_threshold);
++  integrator->set_sample_clamp_direct(options.clamp_direct);
++  integrator->set_sample_clamp_indirect(options.clamp_indirect);
++  integrator->set_max_bounce(options.max_bounces >= 0 ? options.max_bounces : defaults_.max_bounce);
++  integrator->set_max_diffuse_bounce(options.diffuse_bounces >= 0 ? options.diffuse_bounces :
++                                                                    defaults_.max_diffuse_bounce);
++  integrator->set_max_glossy_bounce(options.glossy_bounces >= 0 ? options.glossy_bounces :
++                                                                  defaults_.max_glossy_bounce);
++  integrator->set_max_transmission_bounce(options.transmission_bounces >= 0 ?
++                                              options.transmission_bounces :
++                                              defaults_.max_transmission_bounce);
++  integrator->set_max_volume_bounce(options.volume_bounces >= 0 ?
++                                        options.volume_bounces :
++                                        defaults_.max_volume_bounce);
++  scene->film->set_filter_type(options.filter_type);
++  scene->film->set_filter_width(options.filter_width);
++  /* Without it a shadow catcher drops out of the beauty with its shadow (the combined pass is
++   * then the matte without the shadow, which goes to a separate shadow catcher pass). */
++  scene->film->set_use_approximate_shadow_catcher(true);
++  /* hdCycles' rule (HdCyclesSession::UpdateScene), which it applies only when lights change:
++   * transparent unless a dome light is the background. */
++  bool background_light = false;
++  for (Object *object : scene->objects) {
++    Geometry *geometry = object->get_geometry();
++    if (geometry && geometry->is_light() && static_cast<Light *>(geometry)->is_background_light()) {
++      background_light = true;
++      break;
++    }
++  }
++  scene->background->set_transparent(options.transparent || (!options.opaque && !background_light));
++
++  vector<PassOutput> outputs;
++  bool denoise = false;
++  const string passes = pass_signature(options);
++  const bool create_passes = passes != passes_;
++  if (create_passes && !scene->passes.empty()) {
++    scene->delete_nodes(set<Pass *>(scene->passes.begin(), scene->passes.end()));
++  }
++  passes_.clear();
++  if (!add_passes(scene, options, outputs, denoise, create_passes)) {
++    return fail(2, "unknown output kind");
++  }
++  passes_ = passes;
++  if (create_passes && options.motion_pass) {
++    /* Adding or removing the motion output can change the endpoint projections even when
++     * the camera sockets stayed the same. */
++    scene->camera->tag_modified();
++  }
++  const bool requested_metalfx = denoise && options.denoiser_type == DENOISER_METALFX;
++  bool metalfx = requested_metalfx;
++  if (requested_metalfx) {
++    const char *fallback_reason = nullptr;
++    if (!Denoiser::is_device_supported(DENOISER_METALFX, device_)) {
++      fallback_reason = "unsupported device or build without WITH_METALFX";
++    }
++    else if (scene->has_shadow_catcher()) {
++      fallback_reason = "shadow catcher present";
++    }
++    else if (scene->camera->get_camera_type() == CAMERA_PANORAMA ||
++             scene->camera->get_camera_type() == CAMERA_CUSTOM)
++    {
++      fallback_reason = "panoramic or custom camera";
++    }
++    else if (integrator->get_motion_blur()) {
++      fallback_reason = "shutter motion blur enabled";
++    }
++    if (fallback_reason) {
++      fprintf(stderr,
++              "silica-cycles-render: MetalFX unavailable (%s), falling back to OIDN\n",
++              fallback_reason);
++      metalfx = false;
++    }
++  }
++  const DenoiserType effective_denoiser = metalfx ? DENOISER_METALFX : DENOISER_OPENIMAGEDENOISE;
++  const float effective_upscale = metalfx ? options.upscale_factor : 1.0f;
++  integrator->set_use_denoise(denoise && (metalfx || openimagedenoise_supported()));
++  integrator->set_denoiser_type(effective_denoiser);
++  /* MetalFX (Integrator::get_denoise_params) adds its own guides and keeps the factor in 1..3. */
++  integrator->set_denoiser_upscale_factor(effective_upscale);
++  if (integrator->get_use_denoise()) {
++    integrator->set_denoiser_quality(options.denoise_quality);
++    integrator->set_denoise_use_gpu(options.denoise_use_gpu);
++    integrator->set_denoiser_prefilter(options.denoise_prefilter);
++    integrator->set_denoiser_passes(options.denoise_guides);
++    integrator->set_denoise_start_sample(0);
++    if (metalfx) {
++      integrator->set_use_adaptive_sampling(false);
++    }
++  }
++  integrator->refresh_denoiser_eligibility(
++      scene, scene->get_denoise_device() ? scene->get_denoise_device() : session_->device.get());
++
++  /* ApplyCameraSettings leaves the depth of field alone when the f-stop is 0, and syncs or
++   * restores lens endpoints according to the current request's resolved denoiser. */
++  scene->camera->set_aperturesize(defaults_.aperturesize);
++  scene->camera->set_focaldistance(defaults_.focaldistance);
++  /* The image size is already on the Cycles camera: the window is conformed to it here. */
++  camera->ApplyCameraSettings(delegate_->GetRenderParam(), scene->camera);
++  if (!persistent_) {
++    render_index_.reset(); /* keep_nodes: the Cycles nodes stay */
++    delegate_.reset();
++    stage_si_ = UsdImagingStageSceneIndexRefPtr();
++  }
++  if (!result.updated) {
++    session_->request_denoiser_history_reset();
++  }
++  for (PassOutput &out : outputs) {
++    if (out.denoised) {
++      out.denoiser = effective_denoiser;
++      out.upscale_factor = effective_upscale;
++      out.upscaled = effective_upscale > 1.0f;
++    }
++  }
++  for (PassOutput &out : outputs) {
++    if (out.crypto_layer == "Cryptomatte") {
++      out.crypto_manifest = scene->object_manager->get_cryptomatte_objects(scene);
++    }
++    else if (out.crypto_layer == "CryptoMaterial") {
++      out.crypto_manifest = scene->shader_manager->get_cryptomatte_materials(scene);
++    }
++    else if (out.crypto_layer == "CryptoAsset") {
++      out.crypto_manifest = scene->object_manager->get_cryptomatte_assets(scene);
++    }
++  }
++
++  SessionParams params = session_->params;
++  params.samples = options.samples > 0 ? options.samples : (info.samples > 0 ? info.samples : 64);
++  params.time_limit = options.time_limit;
++  result.samples = params.samples;
++  /* Session::update_scene only raises the integrator's sample count, which also shapes the
++   * sample pattern: a kept scene must start from the request's count, as a new one does. */
++  integrator->set_aa_samples(params.samples);
++
++  RenderPhaseTimer phase_timer;
++  const Window window = render_window(options, width, height);
++  auto output_driver = make_unique<MultiFileOutputDriver>(
++      outputs, window, session_->path_trace(), &stop_outputs_, &phase_timer);
++  MultiFileOutputDriver *driver = output_driver.get();
++  session_->set_output_driver(std::move(output_driver));
++  const bool print_progress = !options.quiet && !persistent_;
++  Session *session = session_.get();
++  session_->progress.set_update_callback([session, &phase_timer, print_progress] {
++    string status, substatus;
++    session->progress.get_status(status, substatus);
++    RenderPhaseTimer::Phase next = RenderPhaseTimer::OTHER;
++    if (status.rfind("Updating Geometry BVH", 0) == 0 ||
++        status.rfind("Updating Scene BVH", 0) == 0)
++    {
++      next = RenderPhaseTimer::BVH;
++    }
++    else if (status.find("Denoising") != string::npos ||
++             substatus.find("Denoising") != string::npos)
++    {
++      next = RenderPhaseTimer::DENOISE;
++    }
++    phase_timer.transition(next, time_dt());
++    if (print_progress) {
++      fprintf(stdout, "\rProgress %05.2f   %s %s   ", session->progress.get_progress() * 100,
++              status.c_str(), substatus.c_str());
++      fflush(stdout);
++    }
++  });
++
++  /* A region is a border render: the buffer covers the window, placed in the full frame
++   * (Cycles' y axis points up). The camera keeps the full size. */
++  BufferParams buffer_params;
++  buffer_params.width = window.x1 - window.x0;
++  buffer_params.height = window.y1 - window.y0;
++  buffer_params.full_x = window.x0;
++  buffer_params.full_y = height - window.y1;
++  buffer_params.full_width = width;
++  buffer_params.full_height = height;
++  result.setup = time_dt() - t;
++
++  t = time_dt();
++  session_->progress.reset(); /* a cancel or error of the previous request */
++  {
++    const std::lock_guard<std::mutex> lock(cancel_mutex_);
++    if (cancelled_.count(id)) {
++      session_->progress.set_update_callback(nullptr);
++      result.cancelled = true;
++      return result;
++    }
++    render_params_ = params;
++    render_buffer_ = buffer_params;
++    session_->reset(params, buffer_params);
++    session_->start();
++    rendering_ = true;
++  }
++  session_->wait();
++  const double render_end = time_dt();
++  phase_timer.transition(RenderPhaseTimer::OTHER, render_end);
++  session_->progress.set_update_callback(nullptr);
++  result.render = render_end - t;
++  result.bvh = phase_timer.bvh;
++  result.denoise = max(phase_timer.denoise, session_->get_denoise_wall_time());
++  result.output = driver->write_seconds();
++  double total_time = 0.0, render_time = 0.0;
++  session_->progress.get_time(total_time, render_time);
++  result.path_trace = render_time;
++  if (!options.quiet && !persistent_) {
++    fprintf(stdout, "\n");
++  }
++  result.written = driver->written();
++  if (cancelled()) {
++    driver->remove_written();
++    result.written = 0;
++    result.cancelled = true;
++    return result;
++  }
++  const string render_error = session_->progress.get_error_message();
++  /* A failed OIDN pass can leave the render device in error even after all raw passes were
++   * written. Keep those outputs; a caller that requires the denoised file checks for it. */
++  if (driver->missing_denoised() && result.written > 0 &&
++      result.written + driver->missing_denoised() == result.requested)
++  {
++    fprintf(stderr, "silica-cycles-render: denoised output unavailable; keeping raw outputs%s%s\n",
++            render_error.empty() ? "" : ": ", render_error.c_str());
++    return result;
++  }
++  if (!render_error.empty()) {
++    return fail(4, string_printf("render failed: %s", render_error.c_str()));
++  }
++  if (result.written != int(outputs.size())) {
++    return fail(5, string_printf("wrote %d of %zu outputs", result.written, outputs.size()));
++  }
++  return result;
++}
++
++/* Load an OpenColorIO config into Cycles' OCIO before any scene or colour-space use. On error,
++ * warn and continue in Cycles' built-in Rec.709. */
++static void load_ocio_config(const string &path)
++{
++  g_exr_color_metadata = ExrColorMetadata{};
++  if (path.empty()) {
++    return;
++  }
++#ifdef WITH_OCIO
++  try {
++    OCIO::ConstConfigRcPtr config = OCIO::Config::CreateFromFile(path.c_str());
++    config->validate();
++    OCIO::SetCurrentConfig(config);
++
++    OCIO::ConstColorSpaceRcPtr scene_linear = config->getColorSpace(OCIO::ROLE_SCENE_LINEAR);
++    if (scene_linear) {
++      g_exr_color_metadata.active = true;
++      g_exr_color_metadata.color_space = scene_linear->getName();
++      try {
++        OCIO::ConstCPUProcessorRcPtr to_xyz;
++        OCIO::ConstCPUProcessorRcPtr step2;
++        const char *xyz_candidates[] = {
++            "lin_ciexyzd65_scene",
++            "CIE XYZ-D65 - Scene-referred",
++            "CIE-XYZ-D65",
++        };
++        for (const char *candidate : xyz_candidates) {
++          if (config->getColorSpace(candidate)) {
++            to_xyz = config->getProcessor(scene_linear->getName(), candidate)
++                         ->getDefaultCPUProcessor();
++            break;
++          }
++        }
++        if (!to_xyz && config->getColorSpace(OCIO::ROLE_INTERCHANGE_SCENE)) {
++          to_xyz = config->getProcessor(scene_linear->getName(), OCIO::ROLE_INTERCHANGE_SCENE)
++                       ->getDefaultCPUProcessor();
++          OCIO::BuiltinTransformRcPtr bt = OCIO::BuiltinTransform::Create();
++          bt->setStyle("UTILITY - ACES-AP0_to_CIE-XYZ-D65_BFD");
++          step2 = config->getProcessor(bt)->getDefaultCPUProcessor();
++        }
++        if (to_xyz) {
++          const float rgb[4][3] = {
++              {1.0f, 0.0f, 0.0f},
++              {0.0f, 1.0f, 0.0f},
++              {0.0f, 0.0f, 1.0f},
++              {1.0f, 1.0f, 1.0f},
++          };
++          float chrom[8] = {};
++          bool valid = true;
++          for (int i = 0; i < 4; i++) {
++            float xyz[3] = {rgb[i][0], rgb[i][1], rgb[i][2]};
++            to_xyz->applyRGB(xyz);
++            if (step2) {
++              step2->applyRGB(xyz);
++            }
++            const float sum = xyz[0] + xyz[1] + xyz[2];
++            if (!(sum > 0.0f) || !std::isfinite(sum)) {
++              valid = false;
++              break;
++            }
++            chrom[i * 2 + 0] = xyz[0] / sum;
++            chrom[i * 2 + 1] = xyz[1] / sum;
++          }
++          if (valid) {
++            std::copy(chrom, chrom + 8, g_exr_color_metadata.chromaticities);
++            g_exr_color_metadata.has_chromaticities = true;
++          }
++        }
++      }
++      catch (const OCIO::Exception &e) {
++        fprintf(stderr,
++                "silica-cycles-render: warning: could not compute EXR chromaticities for '%s': %s\n",
++                g_exr_color_metadata.color_space.c_str(),
++                e.what());
++      }
++    }
++  }
++  catch (const OCIO::Exception &e) {
++    fprintf(stderr,
++            "silica-cycles-render: warning: failed to load OCIO config '%s': %s; "
++            "continuing in Rec.709\n",
++            path.c_str(),
++            e.what());
++  }
++#else
++  fprintf(stderr,
++          "silica-cycles-render: warning: built without OpenColorIO, ignoring --ocio-config '%s'; "
++          "continuing in Rec.709\n",
++          path.c_str());
++#endif
++}
++
++static void write_stats(const Options &options, const RenderResult &result, const double plugins)
++{
++  if (options.stats_path.empty()) {
++    return;
++  }
++  FILE *f = fopen(options.stats_path.c_str(), "w");
++  if (!f) {
++    return;
++  }
++  const string interop_id = ColorSpaceManager::get_scene_linear_interop_id();
++  const bool is_rec709 = (interop_id == "lin_rec709_scene");
++  fprintf(f,
++          "{\"renderer\": \"cycles\", \"device\": \"%s\", \"width\": %d, \"height\": %d, "
++          "\"samples\": %d, \"seconds\": %.4f, \"outputs_written\": %d, \"outputs_requested\": %d, "
++          "\"scene_linear_interop_id\": \"%s\", \"is_rec709\": %s, "
++          "\"phases\": {\"plugins\": %.4f, \"session\": %.4f, \"load\": %.4f, \"sync\": %.4f, "
++          "\"setup\": %.4f, \"render\": %.4f, \"bvh\": %.4f, \"path_trace\": %.4f, "
++          "\"denoise\": %.4f, \"output\": %.4f}, "
++          "\"objects\": {\"ray_visibility\": %d, \"shadow_catchers\": %d, \"holdouts\": %d}}\n",
++          result.device.c_str(), result.width, result.height, result.samples, result.render,
++          result.written, result.requested, interop_id.c_str(), is_rec709 ? "true" : "false",
++          plugins, result.session, result.load, result.sync, result.setup, result.render,
++          result.bvh, result.path_trace, result.denoise, result.output,
++          result.ray_visibility, result.shadow_catchers, result.holdouts);
++  fclose(f);
++}
++
++/* ------------------------------------------------------------------------------------------- */
++/* Serve mode */
++
++static string json_string(const string &text)
++{
++  string out = "\"";
++  for (const unsigned char c : text) {
++    if (c == '"' || c == '\\') {
++      out += '\\';
++      out += char(c);
++    }
++    else if (c < 0x20) {
++      out += string_printf("\\u%04x", c);
++    }
++    else {
++      out += char(c);
++    }
++  }
++  return out + "\"";
++}
++
++static void write_reply(FILE *out, const long id, const RenderResult &r)
++{
++  const char *status = r.cancelled ? "cancelled" : (r.code ? "error" : "ok");
++  fprintf(out,
++          "{\"id\": %ld, \"status\": \"%s\", \"code\": %d, \"error\": %s, \"scene\": \"%s\", "
++          "\"width\": %d, \"height\": %d, \"samples\": %d, \"written\": %d, "
++          "\"seconds\": {\"session\": %.4f, \"load\": %.4f, \"sync\": %.4f, \"setup\": %.4f, "
++          "\"render\": %.4f, \"bvh\": %.4f, \"path_trace\": %.4f, \"denoise\": %.4f, "
++          "\"output\": %.4f, \"stage_update_path\": %s}}\n",
++          id, status, r.code, json_string(r.error).c_str(), r.updated ? "updated" : "new", r.width,
++          r.height, r.samples, r.written, r.session, r.load, r.sync, r.setup, r.render, r.bvh,
++          r.path_trace, r.denoise, r.output, json_string(r.stage_update_path).c_str());
++  fflush(out);
++}
++
++class RequestQueue {
++ public:
++  void push(vector<string> request)
++  {
++    const std::lock_guard<std::mutex> lock(mutex_);
++    requests_.push_back(std::move(request));
++    cond_.notify_one();
++  }
++
++  /* No more requests; the queued ones are dropped. */
++  void close()
++  {
++    const std::lock_guard<std::mutex> lock(mutex_);
++    closed_ = true;
++    requests_.clear();
++    cond_.notify_all();
++  }
++
++  bool pop(vector<string> &request)
++  {
++    std::unique_lock<std::mutex> lock(mutex_);
++    cond_.wait(lock, [this] { return closed_ || !requests_.empty(); });
++    if (requests_.empty()) {
++      return false;
++    }
++    request = std::move(requests_.front());
++    requests_.pop_front();
++    return true;
++  }
++
++ private:
++  std::mutex mutex_;
++  std::condition_variable cond_;
++  std::deque<vector<string>> requests_;
++  bool closed_ = false;
++};
++
++static vector<string> split_fields(const string &line)
++{
++  vector<string> fields;
++  size_t start = 0;
++  while (true) {
++    const size_t tab = line.find('\t', start);
++    fields.push_back(line.substr(start, tab == string::npos ? string::npos : tab - start));
++    if (tab == string::npos) {
++      break;
++    }
++    start = tab + 1;
++  }
++  if (!fields.empty() && !fields.back().empty() && fields.back().back() == '\r') {
++    fields.back().pop_back();
++  }
++  return fields;
++}
++
++static int serve(const Options &startup)
++{
++  /* Replies only on the real stdout; whatever else prints goes to stderr. */
++  const int reply_fd = dup(STDOUT_FILENO);
++  dup2(STDERR_FILENO, STDOUT_FILENO);
++  FILE *replies = fdopen(reply_fd, "w");
++  if (!replies) {
++    return 3;
++  }
++  /* Layers are read whole and kept in memory: a changed root layer can then be diffed. */
++  SdfLayer::SetDetachedLayerRules(SdfLayer::DetachedLayerRules().IncludeAll());
++
++  Renderer renderer(true);
++  string error;
++  if (!renderer.create_session(startup, error)) {
++    fprintf(stderr, "silica-cycles-render: %s\n", error.c_str());
++    return 3;
++  }
++  const string interop_id = ColorSpaceManager::get_scene_linear_interop_id();
++  const bool is_rec709 = (interop_id == "lin_rec709_scene");
++  fprintf(replies,
++          "{\"ready\": true, \"protocol\": 1, \"formats\": [\"exr\", \"pfm\"], \"device\": %s, "
++          "\"scene_linear_interop_id\": %s, \"is_rec709\": %s}\n",
++          json_string(renderer.device_description()).c_str(),
++          json_string(interop_id).c_str(),
++          is_rec709 ? "true" : "false");
++  fflush(replies);
++
++  RequestQueue queue;
++  std::thread reader([&] {
++    string line;
++    while (std::getline(std::cin, line)) {
++      vector<string> fields = split_fields(line);
++      if (fields[0] == "cancel" && fields.size() >= 2) {
++        renderer.cancel(atol(fields[1].c_str()));
++      }
++      else if (fields[0] == "quit") {
++        break;
++      }
++      else if (!fields[0].empty()) {
++        queue.push(std::move(fields));
++      }
++    }
++    /* quit, or the client is gone */
++    queue.close();
++    renderer.cancel_current();
++  });
++
++  int status = 0;
++  vector<string> request;
++  while (queue.pop(request)) {
++    const long id = request.size() >= 2 ? atol(request[1].c_str()) : -1;
++    RenderResult result;
++    if (request[0] != "render" || request.size() < 2) {
++      result.code = 2;
++      result.error = "unknown request " + request[0];
++    }
++    else {
++      vector<const char *> argv = {"silica-cycles-render"};
++      for (size_t i = 2; i < request.size(); i++) {
++        argv.push_back(request[i].c_str());
++      }
++      Options options;
++      options.bvh_type = startup.bvh_type;
++      if (!parse_options(int(argv.size()), argv.data(), options) || options.serve) {
++        result.code = 2;
++        result.error = "bad request arguments";
++      }
++      else if (options.ocio_config != startup.ocio_config) {
++        result.code = 2;
++        result.error = "ocio config differs from serve startup; start a fresh process";
++      }
++      else {
++        result = renderer.render(options, id);
++      }
++    }
++    write_reply(replies, id, result);
++    if (renderer.device_failed()) {
++      fprintf(stderr, "silica-cycles-render: the device failed, exiting\n");
++      status = 4;
++      break;
++    }
++  }
++  fflush(replies);
++  fflush(stderr);
++  /* The OS frees the session; the reader may still wait on stdin after a device failure. */
++  std::_Exit(status);
++}
++
++}  // namespace
++
++int main(const int argc, const char **argv)
++{
++  log_init(nullptr);
++  path_init();
++
++  Options options;
++  if (!parse_options(argc, argv, options)) {
++    return 2;
++  }
++
++  /* Load OCIO before any scene or colour-space query (ShaderManager::init_xyz_transforms). */
++  load_ocio_config(options.ocio_config);
++
++  double plugins = time_dt();
++  PlugRegistry::GetInstance().RegisterPlugins(path_get("usd"));
++  plugins = time_dt() - plugins;
++  if (options.serve) {
++    return serve(options);
++  }
++
++  Renderer renderer(false);
++  const RenderResult result = renderer.render(options);
++  if (result.code == 0 || result.code == 4 || result.code == 5) {
++    write_stats(options, result, plugins);
++  }
++  if (result.code) {
++    fprintf(stderr, "silica-cycles-render: %s\n", result.error.c_str());
++    return result.code;
++  }
++  if (!options.quiet) {
++    fprintf(stdout, "silica-cycles-render: %dx%d, %d samples, %.2f s, %d outputs\n", result.width,
++            result.height, result.samples, result.render, result.written);
++  }
++  return 0;
++}

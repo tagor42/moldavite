@@ -1,0 +1,16 @@
+# Built binary runtime (not tracked)
+runtime/
+/bin/
+production-e2e-out/
+release/
+dist/
+usdz_unpacked/
+usdz_test_out/
+
+# Golden-image test leaves the failing render here for inspection
+tests/golden/*.failed.exr
+tests/golden/cycles/*.failed.exr
+tests/golden/cycles/*.failed.png
+
+__pycache__/
+*.pyc

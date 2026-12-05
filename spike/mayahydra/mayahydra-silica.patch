@@ -1,0 +1,688 @@
+diff --git a/lib/mayaHydra/hydraExtensions/adapters/CMakeLists.txt b/lib/mayaHydra/hydraExtensions/adapters/CMakeLists.txt
+index 195736c..2df777d 100644
+--- a/lib/mayaHydra/hydraExtensions/adapters/CMakeLists.txt
++++ b/lib/mayaHydra/hydraExtensions/adapters/CMakeLists.txt
+@@ -48,6 +48,7 @@ set(HEADERS
+     materialNetworkConverter.h
+     mayaAttrs.h
+     shapeAdapter.h
++    silicaDeformDelta.h
+     tokens.h
+     shadowMatrixComputation.h
+ )
+diff --git a/lib/mayaHydra/hydraExtensions/adapters/meshAdapter.cpp b/lib/mayaHydra/hydraExtensions/adapters/meshAdapter.cpp
+index 3116d17..a3a1e46 100644
+--- a/lib/mayaHydra/hydraExtensions/adapters/meshAdapter.cpp
++++ b/lib/mayaHydra/hydraExtensions/adapters/meshAdapter.cpp
+@@ -18,6 +18,7 @@
+ #include <mayaHydraLib/adapters/adapterRegistry.h>
+ #include <mayaHydraLib/adapters/mayaAttrs.h>
+ #include <mayaHydraLib/adapters/shapeAdapter.h>
++#include <mayaHydraLib/adapters/silicaDeformDelta.h>
+ #include <mayaHydraLib/adapters/tokens.h>
+ #include <mayaHydraLib/sceneIndex/mayaHydraSceneIndex.h>
+ 
+@@ -29,6 +30,7 @@
+ #include <pxr/pxr.h>
+ #include <pxr/usd/usdGeom/tokens.h>
+ 
++#include <maya/MAnimControl.h>
+ #include <maya/MCallbackIdArray.h>
+ #include <maya/MFloatArray.h>
+ #include <maya/MFnAttribute.h>
+@@ -40,7 +42,9 @@
+ #include <maya/MPlug.h>
+ #include <maya/MPolyMessage.h>
+ 
++#include <atomic>
+ #include <functional>
++#include <mutex>
+ #include <string>
+ #include <unordered_set>
+ 
+@@ -270,7 +274,7 @@ public:
+     }
+ 
+     /// Return vertex positions as a primvar value.
+-    VtValue GetPoints()
++    VtValue GetPoints(bool updateDeformDelta = true)
+     {
+         MayaHydra::DgAccessLock dgLock;
+ 
+@@ -286,6 +290,26 @@ public:
+         }
+         VtVec3fArray ret;
+         ret.assign(rawPoints, rawPoints + mesh.numVertices());
++
++        if (updateDeformDelta) {
++            if (SilicaDeform::IsSilicaDeformAovEnabled()) {
++                const double frame = MAnimControl::currentTime().as(MTime::uiUnit());
++                std::lock_guard<std::mutex> lock(_deformDeltaMutex);
++                const auto deformUpdate = _deformDelta.Update(frame, ret);
++                _hasDeformDeltaHistory.store(true, std::memory_order_release);
++                if (deformUpdate.becameDeforming) {
++                    _hasEverDeformed.store(true, std::memory_order_release);
++                    _pendingDeformDescriptorDirty.store(true, std::memory_order_release);
++                }
++            } else if (_hasDeformDeltaHistory.load(std::memory_order_acquire)
++                       || _hasEverDeformed.load(std::memory_order_acquire)) {
++                std::lock_guard<std::mutex> lock(_deformDeltaMutex);
++                _deformDelta.Reset();
++                _hasDeformDeltaHistory.store(false, std::memory_order_release);
++                _hasEverDeformed.store(false, std::memory_order_release);
++                _pendingDeformDescriptorDirty.store(false, std::memory_order_release);
++            }
++        }
+         return VtValue(ret);
+     }
+ 
+@@ -347,6 +371,14 @@ public:
+             return GetUVs();
+         }
+ 
++        if (key == MayaHydraAdapterTokens->silica_dP && SilicaDeform::IsSilicaDeformAovEnabled()
++            && _hasEverDeformed.load(std::memory_order_acquire)) {
++            std::lock_guard<std::mutex> lock(_deformDeltaMutex);
++            if (_deformDelta.HasEverDeformed()) {
++                return VtValue(_deformDelta.Delta());
++            }
++        }
++
+         // Let base class handle other keys
+         return MayaHydraShapeAdapter::Get(key);
+     }
+@@ -361,7 +393,9 @@ public:
+ 
+         if (key == HdTokens->points) {
+             return GetMayaHydraSceneIndex()->SampleValues(
+-                maxSampleCount, times, samples, [&]() -> VtValue { return GetPoints(); });
++                maxSampleCount, times, samples, [&]() -> VtValue {
++                    return GetPoints(/*updateDeformDelta=*/false);
++                });
+         } 
+ 
+         if (key == HdTokens->normals) {
+@@ -381,6 +415,13 @@ public:
+             return 1;
+         }
+ 
++        if (key == MayaHydraAdapterTokens->silica_dP && SilicaDeform::IsSilicaDeformAovEnabled()
++            && _hasEverDeformed.load(std::memory_order_acquire)) {
++            times[0] = 0.0f;
++            samples[0] = Get(key);
++            return 1;
++        }
++
+         return 0;
+     }
+ 
+@@ -513,6 +554,13 @@ public:
+ 
+         if (interpolation == HdInterpolationVertex) {
+             localDescs = { { UsdGeomTokens->points, interpolation, HdPrimvarRoleTokens->point } };
++            if (SilicaDeform::IsSilicaDeformAovEnabled()
++                && _hasEverDeformed.load(std::memory_order_acquire)) {
++                localDescs.push_back(
++                    { MayaHydraAdapterTokens->silica_dP,
++                      interpolation,
++                      HdPrimvarRoleTokens->vector });
++            }
+         } else if (interpolation == HdInterpolationFaceVarying) {
+             static const bool useMayaNormals = MayaHydraSceneIndex::useMayaNormals();
+ 
+@@ -580,6 +628,13 @@ private:
+         if (useMayaNormals) {
+             notifier.dirtyNormals();
+         }
++        if (SilicaDeform::IsSilicaDeformAovEnabled()) {
++            if (_pendingDeformDescriptorDirty.exchange(false, std::memory_order_acq_rel)) {
++                notifier.dirtyPrimvars();
++            } else if (_hasEverDeformed.load(std::memory_order_acquire)) {
++                notifier.dirtyPrimvar(MayaHydraAdapterTokens->silica_dP);
++            }
++        }
+     }
+ 
+     static void _NotifyConnectivityChanged(MayaHydraMeshAdapter* adapter)
+@@ -704,6 +759,12 @@ private:
+     // To work around this, we register these callbacks specially, and only
+     // remove them if the underlying node is currently valid.
+     MCallbackIdArray _buggyCallbacks;
++
++    mutable std::mutex                                            _deformDeltaMutex;
++    SilicaDeform::SilicaDeformDeltaTracker<GfVec3f, VtVec3fArray> _deformDelta;
++    std::atomic<bool>                                             _hasDeformDeltaHistory { false };
++    std::atomic<bool>                                             _hasEverDeformed { false };
++    std::atomic<bool>                                             _pendingDeformDescriptorDirty { false };
+ };
+ 
+ TF_REGISTRY_FUNCTION(TfType)
+diff --git a/lib/mayaHydra/hydraExtensions/adapters/renderItemAdapter.cpp b/lib/mayaHydra/hydraExtensions/adapters/renderItemAdapter.cpp
+index 9e29d38..b3302d3 100644
+--- a/lib/mayaHydra/hydraExtensions/adapters/renderItemAdapter.cpp
++++ b/lib/mayaHydra/hydraExtensions/adapters/renderItemAdapter.cpp
+@@ -376,6 +376,7 @@ void MayaHydraRenderItemAdapter::UpdateFromDelta(const UpdateFromDeltaData& data
+     }
+ 
+     // Vertices
++    bool positionsUpdated = false;
+     if (geomChanged && vertexBuffercount) {
+         //vertexBuffercount > 0 means geom is non null
+         for (int vbIdx = 0; vbIdx < vertexBuffercount; vbIdx++) {
+@@ -409,6 +410,7 @@ void MayaHydraRenderItemAdapter::UpdateFromDelta(const UpdateFromDeltaData& data
+                     const auto* vertexPositions = reinterpret_cast<const GfVec3f*>(verts->map());
+                     if (TF_VERIFY(vertexPositions)) {
+                         _positions.assign(vertexPositions, vertexPositions + vertCount);
++                        positionsUpdated = true;
+                     }
+                     verts->unmap();
+                 }
+@@ -689,6 +691,24 @@ void MayaHydraRenderItemAdapter::UpdateFromDelta(const UpdateFromDeltaData& data
+         default: break;
+         }
+     }
++
++    // Track object-space vertex deformation delta (`silica_dP`) after any index-based truncation
++    // of `_positions` above so the delta length always matches `_positions`.
++    if (positionsUpdated
++        && (_primitive == MHWRender::MGeometry::Primitive::kTriangles
++            || _primitive == MHWRender::MGeometry::Primitive::kTriangleStrip)) {
++        if (SilicaDeform::IsSilicaDeformAovEnabled()) {
++            const double frame = MAnimControl::currentTime().as(MTime::uiUnit());
++            const auto deformUpdate = _deformDelta.Update(frame, _positions);
++            if (deformUpdate.becameDeforming) {
++                notifier.dirtyPrimvars();
++            } else if (_deformDelta.HasEverDeformed()) {
++                notifier.dirtyPrimvar(MayaHydraAdapterTokens->silica_dP);
++            }
++        } else if (_deformDelta.HasCurrent()) {
++            _deformDelta.Reset();
++        }
++    }
+ }
+ 
+ HdMeshTopology MayaHydraRenderItemAdapter::GetMeshTopology()
+@@ -716,6 +736,10 @@ VtValue MayaHydraRenderItemAdapter::Get(const TfToken& key)
+     if (key == MayaHydraAdapterTokens->st) {
+         return VtValue(_uvs);
+     }
++    if (key == MayaHydraAdapterTokens->silica_dP && SilicaDeform::IsSilicaDeformAovEnabled()
++        && _deformDelta.HasEverDeformed()) {
++        return VtValue(_deformDelta.Delta());
++    }
+     if (key == HdTokens->displayColor) {
+         return VtValue(GfVec4f(
+             _wireframeColor[0], _wireframeColor[1], _wireframeColor[2], _wireframeColor[3]));
+@@ -756,6 +780,10 @@ MayaHydraRenderItemAdapter::GetPrimvarDescriptors(HdInterpolation interpolation)
+                 {MayaHydraAdapterTokens->st, interpolation, HdPrimvarRoleTokens->textureCoordinate}); //uvs
+             localDescs.push_back(
+                 {MayaHydraAdapterTokens->tangents, interpolation, HdPrimvarRoleTokens->textureCoordinate}); //tangents
++            if (SilicaDeform::IsSilicaDeformAovEnabled() && _deformDelta.HasEverDeformed()) {
++                localDescs.push_back(
++                    {MayaHydraAdapterTokens->silica_dP, interpolation, HdPrimvarRoleTokens->vector});
++            }
+         }
+     } else if (interpolation == HdInterpolationConstant) {
+         switch(_primitive){
+diff --git a/lib/mayaHydra/hydraExtensions/adapters/renderItemAdapter.h b/lib/mayaHydra/hydraExtensions/adapters/renderItemAdapter.h
+index 5c6f320..4ebec53 100644
+--- a/lib/mayaHydra/hydraExtensions/adapters/renderItemAdapter.h
++++ b/lib/mayaHydra/hydraExtensions/adapters/renderItemAdapter.h
+@@ -20,6 +20,7 @@
+ #include <mayaHydraLib/adapters/adapter.h>
+ #include <mayaHydraLib/adapters/adapterDebugCodes.h>
+ #include <mayaHydraLib/adapters/materialNetworkConverter.h>
++#include <mayaHydraLib/adapters/silicaDeformDelta.h>
+ 
+ #include <pxr/base/gf/matrix4d.h>
+ #include <pxr/base/gf/bbox3d.h>
+@@ -222,6 +223,7 @@ private:
+     VtVec3fArray                _normals = {};//Are per vertex
+     VtVec3fArray                _tangents = {}; //Are face varying
+     VtVec2fArray                _uvs = {}; //Are face varying
++    SilicaDeform::SilicaDeformDeltaTracker<GfVec3f, VtVec3fArray> _deformDelta;
+     MGeometry::Primitive        _primitive;
+     MString                     _name;
+     // [0] = shutter centre (current frame), [1] = shutter close, [2] = shutter open.
+diff --git a/lib/mayaHydra/hydraExtensions/adapters/silicaDeformDelta.h b/lib/mayaHydra/hydraExtensions/adapters/silicaDeformDelta.h
+new file mode 100644
+index 0000000..4a15a69
+--- /dev/null
++++ b/lib/mayaHydra/hydraExtensions/adapters/silicaDeformDelta.h
+@@ -0,0 +1,157 @@
++//
++// Copyright 2026 Silica
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++//
++#ifndef MAYAHYDRALIB_SILICA_DEFORM_DELTA_H
++#define MAYAHYDRALIB_SILICA_DEFORM_DELTA_H
++
++#include <cmath>
++#include <cstddef>
++#include <cstdlib>
++#include <utility>
++
++namespace SilicaDeform {
++
++/// Dynamically checks whether Silica's MetalFX deformation-delta AOV supplier is enabled.
++/// Not cached in a static so Silica can toggle it at runtime when switching OIDN <-> MetalFX.
++inline bool IsSilicaDeformAovEnabled()
++{
++    const char* env = std::getenv("SILICA_METALFX_DEFORM_AOV");
++    return env != nullptr && env[0] == '1' && env[1] == '\0';
++}
++
++/// Pure-C++ per-mesh vertex deformation delta tracker for MetalFX approach A (`silica_dP`).
++///
++/// Tracks the previous and current object-space vertex positions together with the Maya frame
++/// number (`MAnimControl::currentTime().as(MTime::uiUnit())`) at which they were read:
++/// - When time advances by exactly one frame step in either direction (`|dt| == 1.0` within
++///   `kFrameEps`) and the vertex count is unchanged, `delta[i] = prev[i] - curr[i]`.
++/// - Otherwise (first read, same time, time jump, or vertex-count / topology change), `delta` is
++///   all zeros.
++/// - `HasEverDeformed()` becomes true only once points actually differ between two distinct times,
++///   so static meshes never expose `silica_dP` or allocate a delta buffer.
++template <typename Vec3, typename Array>
++class SilicaDeformDeltaTracker
++{
++public:
++    static constexpr double kFrameEps = 1e-4;
++
++    struct UpdateResult
++    {
++        bool becameDeforming = false;
++        bool hasNonZeroDelta = false;
++    };
++
++    UpdateResult Update(double frame, const Array& points)
++    {
++        UpdateResult result;
++        const size_t count = points.size();
++
++        if (!_hasCurrent) {
++            _hasCurrent = true;
++            _currentFrame = frame;
++            _currentPoints = points;
++            _hasNonZeroDelta = false;
++            return result;
++        }
++
++        const double dt = frame - _currentFrame;
++        const double absDt = std::abs(dt);
++
++        if (absDt <= kFrameEps) {
++            _currentFrame = frame;
++            _currentPoints = points;
++            if (_hasEverDeformed) {
++                _delta.assign(count, Vec3(0.0f, 0.0f, 0.0f));
++            }
++            _hasNonZeroDelta = false;
++            return result;
++        }
++
++        const bool oneFrameStep = std::abs(absDt - 1.0) <= kFrameEps;
++        const bool sameCount = (count == _currentPoints.size());
++
++        if (oneFrameStep && sameCount) {
++            Array nextDelta(count);
++            Vec3* dst = nextDelta.data();
++            bool anyNonZero = false;
++            for (size_t i = 0; i < count; ++i) {
++                const Vec3 diff = _currentPoints[i] - points[i];
++                dst[i] = diff;
++                if (diff[0] != 0.0f || diff[1] != 0.0f || diff[2] != 0.0f) {
++                    anyNonZero = true;
++                }
++            }
++            if (anyNonZero && !_hasEverDeformed) {
++                _hasEverDeformed = true;
++                result.becameDeforming = true;
++            }
++            if (_hasEverDeformed) {
++                _delta = std::move(nextDelta);
++            }
++            _hasNonZeroDelta = anyNonZero;
++            result.hasNonZeroDelta = anyNonZero;
++        } else {
++            // Time jump or topology change: delta must be zero. Still detect first-time
++            // deformation across a time jump (with matching count) so the descriptor is ready
++            // on the following single-frame step.
++            if (!_hasEverDeformed && sameCount) {
++                for (size_t i = 0; i < count; ++i) {
++                    const Vec3 diff = _currentPoints[i] - points[i];
++                    if (diff[0] != 0.0f || diff[1] != 0.0f || diff[2] != 0.0f) {
++                        _hasEverDeformed = true;
++                        result.becameDeforming = true;
++                        break;
++                    }
++                }
++            }
++            if (_hasEverDeformed) {
++                _delta.assign(count, Vec3(0.0f, 0.0f, 0.0f));
++            }
++            _hasNonZeroDelta = false;
++        }
++
++        _currentFrame = frame;
++        _currentPoints = points;
++        return result;
++    }
++
++    void Reset()
++    {
++        _hasCurrent = false;
++        _currentFrame = 0.0;
++        _currentPoints.clear();
++        _delta.clear();
++        _hasEverDeformed = false;
++        _hasNonZeroDelta = false;
++    }
++
++    bool HasCurrent() const { return _hasCurrent; }
++    bool HasEverDeformed() const { return _hasEverDeformed; }
++    bool HasNonZeroDelta() const { return _hasNonZeroDelta; }
++    double CurrentFrame() const { return _currentFrame; }
++    const Array& Delta() const { return _delta; }
++
++private:
++    bool   _hasCurrent = false;
++    double _currentFrame = 0.0;
++    Array  _currentPoints;
++    Array  _delta;
++    bool   _hasEverDeformed = false;
++    bool   _hasNonZeroDelta = false;
++};
++
++} // namespace SilicaDeform
++
++#endif // MAYAHYDRALIB_SILICA_DEFORM_DELTA_H
+diff --git a/lib/mayaHydra/hydraExtensions/adapters/tokens.h b/lib/mayaHydra/hydraExtensions/adapters/tokens.h
+index 4d6f39a..5e2a870 100644
+--- a/lib/mayaHydra/hydraExtensions/adapters/tokens.h
++++ b/lib/mayaHydra/hydraExtensions/adapters/tokens.h
+@@ -94,7 +94,8 @@ PXR_NAMESPACE_OPEN_SCOPE
+     (mayaCustomDagNode)                       \
+     (mayaNode)                                \
+     (mayaTypeName)                            \
+-    (mayaAttributes)
++    (mayaAttributes)                          \
++    (silica_dP)
+ 
+ // clang-format on
+ 
+diff --git a/lib/mayaHydra/hydraExtensions/sceneIndex/mayaHydraSceneIndex.cpp b/lib/mayaHydra/hydraExtensions/sceneIndex/mayaHydraSceneIndex.cpp
+index e964d35..ef5dcdd 100644
+--- a/lib/mayaHydra/hydraExtensions/sceneIndex/mayaHydraSceneIndex.cpp
++++ b/lib/mayaHydra/hydraExtensions/sceneIndex/mayaHydraSceneIndex.cpp
+@@ -13,6 +13,7 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ //
++// Modified by Silica, 2026: _Destroy runs once and leaves another scene index's fallback path mapper alone.
+ 
+ #include "mayaHydraSceneIndex.h"
+ 
+@@ -436,6 +437,12 @@ void MayaHydraSceneIndex::_Destroy()
+     // file read (see ShouldSkipHydraUpdates()). Set _isTearingDown so reentrant callers
+     // no-op via ShouldSkipHydraUpdates()/IsTearingDown() instead of touching Hydra state
+     // mid-teardown. A null _renderIndex outside teardown remains a TF_VERIFY error.
++    // Silica: once only. MtohRenderOverride tears the scene index down when the viewport leaves
++    // Hydra (Teardown()); its destructor may run much later, after another scene index set its
++    // own fallback path mapper.
++    if (_isTearingDown) {
++        return;
++    }
+     _isTearingDown = true;
+ 
+     for (auto callback : _callbacks) {
+@@ -460,8 +467,11 @@ void MayaHydraSceneIndex::_Destroy()
+     _renderItemsAdaptersFast.clear();
+     _customAdapters.clear();
+ 
+-    // Unregister the fallback path mapper.
+-    Fvp::PathMapperRegistry::Instance().SetFallbackMapper(nullptr);
++    // Unregister the fallback path mapper (Silica: only if it is still ours).
++    auto& pathMappers = Fvp::PathMapperRegistry::Instance();
++    if (pathMappers.GetFallbackMapper() == _mayaPathMapper) {
++        pathMappers.SetFallbackMapper(nullptr);
++    }
+ }
+ 
+ void MayaHydraSceneIndex::UpdateRenderItems(const MDataServerOperation::MViewportScene& scene)
+diff --git a/lib/mayaHydra/hydraExtensions/sceneIndex/mayaHydraSceneIndex.h b/lib/mayaHydra/hydraExtensions/sceneIndex/mayaHydraSceneIndex.h
+index 69c1b46..d9c7bb6 100644
+--- a/lib/mayaHydra/hydraExtensions/sceneIndex/mayaHydraSceneIndex.h
++++ b/lib/mayaHydra/hydraExtensions/sceneIndex/mayaHydraSceneIndex.h
+@@ -13,6 +13,7 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ //
++// Modified by Silica, 2026: Teardown() (see mayaHydraSceneIndex.cpp, _Destroy).
+ 
+ #ifndef MAYAHYDRASCENEINDEX_H
+ #define MAYAHYDRASCENEINDEX_H
+@@ -180,6 +181,9 @@ public:
+     /// True while _Destroy() is in progress. Reentrant Maya callbacks during teardown must
+     /// no-op (see ShouldSkipHydraUpdates()); this is expected, not an error.
+     bool IsTearingDown() const { return _isTearingDown; }
++    // Silica: tear down now (adapters and their Maya callbacks go), whoever still holds a reference
++    // to this scene index. MtohRenderOverride calls it when it lets its render index go.
++    void Teardown() { _Destroy(); }
+ 
+     /// Returns the non-owning render index pointer. Must not be called while tearing down;
+     /// TF_VERIFY on violation. Callers that may run from Maya callbacks should guard with
+diff --git a/lib/mayaHydra/mayaPlugin/CMakeLists.txt b/lib/mayaHydra/mayaPlugin/CMakeLists.txt
+index 0f827e7..7566148 100644
+--- a/lib/mayaHydra/mayaPlugin/CMakeLists.txt
++++ b/lib/mayaHydra/mayaPlugin/CMakeLists.txt
+@@ -63,6 +63,19 @@ target_compile_definitions(${TARGET_NAME}
+         $<$<BOOL:${IS_WINDOWS}>:_WIN32>
+ )
+ 
++# Modified by Silica, 2026: the MayaUSD and USD this build links against, for the load-time check
++# in plugin.cpp (silicaRuntimeProblem).
++if (MayaUsd_FOUND AND DEFINED PXR_USD_LOCATION)
++    get_filename_component(SILICA_MAYAUSD_LIB_DIR "${MAYAUSDAPI_LIBRARY}" DIRECTORY)
++    get_filename_component(SILICA_MAYAUSD_LIB_DIR "${SILICA_MAYAUSD_LIB_DIR}" REALPATH)
++    get_filename_component(SILICA_USD_LIB_DIR "${PXR_USD_LOCATION}/lib" REALPATH)
++    target_compile_definitions(${TARGET_NAME}
++        PRIVATE
++            SILICA_MAYAUSD_LIB_DIR="${SILICA_MAYAUSD_LIB_DIR}"
++            SILICA_USD_LIB_DIR="${SILICA_USD_LIB_DIR}"
++    )
++endif()
++
+ if (MAYA_HAS_VIEW_SELECTED_OBJECT_API)
+     target_compile_definitions(${TARGET_NAME}
+         PRIVATE
+diff --git a/lib/mayaHydra/mayaPlugin/plugin.cpp b/lib/mayaHydra/mayaPlugin/plugin.cpp
+index d08eeb1..e06a72f 100644
+--- a/lib/mayaHydra/mayaPlugin/plugin.cpp
++++ b/lib/mayaHydra/mayaPlugin/plugin.cpp
+@@ -51,6 +51,10 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
++#if !defined(_WIN32)
++#include <dlfcn.h>
++#endif
++
+ // Maya plugin init/uninit functions
+ 
+ #if MAYA_API_VERSION < 20240000
+@@ -81,6 +85,52 @@ namespace {
+ 
+     std::vector<MCallbackId> _pluginLoadingCallbackIds;
+ 
++    // Silica: this build is linked against one MayaUSD and its USD (SILICA_MAYAUSD_LIB_DIR,
++    // SILICA_USD_LIB_DIR, set by mayaPlugin/CMakeLists.txt) and must be the only MayaHydra in the
++    // process. dyld reuses the MayaUSD/USD libraries Maya already loaded, whatever this build was
++    // linked against, so after a MayaUSD update it would run on another MayaUSD with some
++    // libraries from the old one. And USD loads the file named by the first "mayaHydraLib"
++    // plugInfo it registered for the adapter types (MayaHydraAdapterRegistry::LoadAllPlugin): if
++    // that is another MayaHydra's, two copies of the library end up in the process and USD aborts
++    // ("multiple debug symbol definitions"). Returns why this build must not initialize, or "".
++    std::string silicaRuntimeProblem()
++    {
++    #if defined(SILICA_MAYAUSD_LIB_DIR) && defined(SILICA_USD_LIB_DIR) && !defined(_WIN32)
++        namespace fs = std::filesystem;
++        const auto canonical = [](const fs::path& path) {
++            std::error_code error;
++            const fs::path real = fs::canonical(path, error);
++            return error ? path : real;
++        };
++        const auto fileOf = [&](const void* address) {
++            Dl_info info {};
++            if (!address || !dladdr(address, &info) || !info.dli_fname) {
++                return fs::path();
++            }
++            return canonical(info.dli_fname);
++        };
++        const fs::path mayaUsdLib = fileOf(reinterpret_cast<const void*>(&MayaUsdAPI::getUsdRunTimeName)).parent_path();
++        const fs::path usdLib = fileOf(reinterpret_cast<const void*>(&PXR_NS::PlugRegistry::GetInstance)).parent_path();
++        if (mayaUsdLib != canonical(SILICA_MAYAUSD_LIB_DIR) || usdLib != canonical(SILICA_USD_LIB_DIR)) {
++            return std::string("it was built for the MayaUSD in ") + SILICA_MAYAUSD_LIB_DIR
++                + " (USD in " + SILICA_USD_LIB_DIR + "), but this Maya runs the MayaUSD in "
++                + mayaUsdLib.string() + " (USD in " + usdLib.string()
++                + "). Restart Maya: Silica then uses Autodesk's MayaHydra until it is rebuilt for this MayaUSD";
++        }
++        const fs::path ours = fileOf(reinterpret_cast<const void*>(&PXR_NS::MayaHydraAdapter::Initialize));
++        const PXR_NS::PlugPluginPtr plugin = PXR_NS::PlugRegistry::GetInstance().GetPluginWithName("mayaHydraLib");
++        if (!plugin) {
++            return "USD has no \"mayaHydraLib\" plug-in: this build's lib/usd is not on PXR_PLUGINPATH_NAME";
++        }
++        if (canonical(plugin->GetPath()) != ours) {
++            return "USD's \"mayaHydraLib\" plug-in is " + plugin->GetPath() + ", not this build's "
++                + ours.string() + ": PXR_PLUGINPATH_NAME lists another MayaHydra's lib/usd first. Loading "
++                "would put two MayaHydra libraries in this Maya and USD would abort it";
++        }
++    #endif
++        return {};
++    }
++
+     void setEnv(const std::string& name, const std::string& value)
+     {
+     #if defined(_WIN32)
+@@ -191,6 +241,13 @@ PLUGIN_EXPORT MStatus initializePlugin(MObject obj)
+ {
+     SceneModifiedGuard guard;
+ 
++    // Silica: refuse, with the reason, where this build would mix installs or crash Maya.
++    const std::string silicaProblem = silicaRuntimeProblem();
++    if (!silicaProblem.empty()) {
++        MGlobal::displayError(MString("mayaHydra (Silica's build) not loaded: ") + silicaProblem.c_str());
++        return MS::kFailure;
++    }
++
+     MString experimental("mayaHydra is experimental.");
+     MGlobal::displayWarning(experimental);
+ 
+diff --git a/lib/mayaHydra/mayaPlugin/renderOverride.cpp b/lib/mayaHydra/mayaPlugin/renderOverride.cpp
+index 11c788c..34da786 100644
+--- a/lib/mayaHydra/mayaPlugin/renderOverride.cpp
++++ b/lib/mayaHydra/mayaPlugin/renderOverride.cpp
+@@ -15,6 +15,9 @@
+ //
+ // Copyright 2024 Autodesk, Inc. All rights reserved.
+ //
++// Modified by Silica, 2026: the Maya scene index is torn down together with its render index
++// (_ClearMayaHydraSceneIndex); the 10 Hz redraw timer stands back while Silica redraws on each
++// new Cycles image (_TimerCallback).
+ 
+ 
+ // GL loading library needs to be included before any other OpenGL headers.
+@@ -136,6 +139,10 @@
+ #include <maya/MSceneMessage.h>
+ #include <maya/MSelectionList.h>
+ #include <maya/MTimerMessage.h>
++
++#if !defined(_WIN32)
++#include <dlfcn.h>
++#endif
+ #include <maya/MUiMessage.h>
+ #include <maya/MFnCamera.h>
+ #include <maya/MFileIO.h>
+@@ -1447,6 +1454,15 @@ void MtohRenderOverride::_ClearMayaHydraSceneIndex()
+     _mayaHydraSceneIndex->_Destroy();
+ #else
+     _dataProducerMergingSceneIndexProxy->RemoveSceneIndex(_mayaHydraSceneIndex);
++    // Silica: tear the scene index down now. Something else can still hold a reference, so its
++    // destructor (and its _Destroy, which removes the adapters' Maya callbacks) could run after the
++    // frame pass's render index is gone (ClearHydraResources resets it). An adapter's attribute
++    // callback then reached the freed render index: with MtoA, viewport on, off and on again, an
++    // Arnold attribute change on a light that existed before -> segfault in
++    // HdRenderIndex::IsRprimTypeSupported; an addAttr after File > New the same way.
++    if (_mayaHydraSceneIndex) {
++        _mayaHydraSceneIndex->Teardown();
++    }
+ #endif
+     _mayaHydraSceneIndex.Reset();
+ }
+@@ -2371,6 +2387,35 @@ void MtohRenderOverride::_PlayblastingChanged(bool playBlasting, void* userData)
+     CHECK_MSTATUS(status);
+ }
+ 
++namespace {
++// Silica: true while Silica's scene index redraws the viewport on each new Cycles image (its hook
++// on the patched hdCycles' image callback is installed and on: silica_hd_redraw_stats, exported
++// by silicaSceneIndex.dylib; 2 = hook state, 0 when hooked; 3 = enabled). Looked up at run time,
++// so nothing changes without Silica or with SILICA_VIEWPORT_EVENT_REDRAW=0. Only for hdCycles.
++bool _SilicaRedrawsOnEachImage(const TfToken& rendererName)
++{
++#if defined(_WIN32)
++    return false;
++#else
++    static const TfToken kCycles("HdCyclesPlugin");
++    if (rendererName != kCycles) {
++        return false;
++    }
++    using Stats = long long (*)(int);
++    static std::atomic<Stats> stats { nullptr };
++    Stats function = stats.load();
++    if (!function) {
++        function = reinterpret_cast<Stats>(dlsym(RTLD_DEFAULT, "silica_hd_redraw_stats"));
++        if (!function) {
++            return false; // not loaded (yet): the library loads with the Cycles delegate
++        }
++        stats.store(function);
++    }
++    return function(2) == 0 && function(3) == 1;
++#endif
++}
++} // namespace
++
+ void MtohRenderOverride::_TimerCallback(float, float, void* data)
+ {
+     auto* instance = reinterpret_cast<MtohRenderOverride*>(data);
+@@ -2379,9 +2424,18 @@ void MtohRenderOverride::_TimerCallback(float, float, void* data)
+     }
+ 
+     std::lock_guard<std::mutex> lock(instance->_lastRenderTimeMutex);
+-    if ((std::chrono::system_clock::now() - instance->_lastRenderTime) < std::chrono::seconds(5)) {
+-        MGlobal::executeCommandOnIdle("refresh -f");
++    const auto sinceRender = std::chrono::system_clock::now() - instance->_lastRenderTime;
++    if (sinceRender >= std::chrono::seconds(5)) {
++        return;
++    }
++    // Silica: while the delegate's host redraws on each new image, this 10 Hz "refresh -f" only
++    // redrew the same image (measured: ~12 draws/s for ~2 new Cycles images/s, ~18 % of Maya's
++    // main thread, spike/mayahydra/gui_redraw.py). Then it refreshes only when nothing drew for a
++    // second, a fallback should images stop coming.
++    if (sinceRender < std::chrono::seconds(1) && _SilicaRedrawsOnEachImage(instance->_rendererDesc.rendererName)) {
++        return;
+     }
++    MGlobal::executeCommandOnIdle("refresh -f");
+ }
+ 
+ void MtohRenderOverride::_PanelDeletedCallback(const MString& panelName, void* data)

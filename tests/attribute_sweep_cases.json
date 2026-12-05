@@ -1,0 +1,645 @@
+{
+  "schema_version": 1,
+  "description": "Render-affecting shader and light attribute sweep table for Moldavite (Cycles) vs Arnold (kick).",
+  "rig": {
+    "sphere_radius": 1.0,
+    "sphere_subdivisions_axis": 96,
+    "sphere_subdivisions_height": 64,
+    "ground_size": 40.0,
+    "ground_y": -1.0,
+    "camera_distance": 6.0,
+    "camera_tilt_deg": -15.0,
+    "ortho_width": 2.6,
+    "interior_fraction": 0.92,
+    "base_grey": [0.5, 0.5, 0.5]
+  },
+  "lightings": {
+    "distant_30": {
+      "kind": "directional",
+      "angle_from_view_deg": 30.0,
+      "intensity": 1.5,
+      "color": [1.0, 1.0, 1.0]
+    },
+    "distant_70": {
+      "kind": "directional",
+      "angle_from_view_deg": 70.0,
+      "intensity": 2.5,
+      "color": [1.0, 1.0, 1.0]
+    },
+    "dome": {
+      "kind": "dome",
+      "intensity": 1.0,
+      "color": [1.0, 1.0, 1.0],
+      "use_hdr": true
+    }
+  },
+  "thresholds": {
+    "ratio_min": 0.97,
+    "ratio_max": 1.03,
+    "p95_max": 0.05
+  },
+  "nodes": {
+    "aiStandardSurface": {
+      "category": "surface",
+      "maya_type": "aiStandardSurface",
+      "rig": "sphere",
+      "base_attrs": {
+        "base": 1.0,
+        "baseColor": [0.5, 0.5, 0.5]
+      },
+      "attributes": [
+        {"name": "base", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "baseColor", "type": "color", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.8, 0.35, 0.15], "extreme": [0.05, 0.95, 0.1]}},
+        {"name": "diffuseRoughness", "type": "float", "setup": {"specular": 0.0}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "metalness", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "specular", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "specularColor", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.6, 0.3], "extreme": [0.1, 0.4, 1.0]}},
+        {"name": "specularRoughness", "type": "float", "values": {"default": 0.2, "mid": 0.5, "extreme": 0.95}},
+        {"name": "specularIOR", "type": "float", "values": {"default": 1.5, "mid": 2.0, "extreme": 3.0}},
+        {"name": "specularAnisotropy", "type": "float", "setup": {"specularRoughness": 0.4}, "values": {"default": 0.0, "mid": 0.5, "extreme": 0.9}},
+        {"name": "specularRotation", "type": "float", "setup": {"specularRoughness": 0.4, "specularAnisotropy": 0.7}, "values": {"default": 0.0, "mid": 0.25, "extreme": 0.5}},
+        {"name": "transmission", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "transmissionColor", "type": "color", "setup": {"transmission": 1.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.8, 0.5, 0.3], "extreme": [0.2, 0.9, 0.4]}},
+        {"name": "transmissionDepth", "type": "float", "setup": {"transmission": 1.0, "transmissionColor": [0.6, 0.3, 0.2]}, "values": {"default": 0.0, "mid": 0.5, "extreme": 2.0}},
+        {"name": "transmissionScatter", "type": "color", "setup": {"transmission": 1.0, "transmissionDepth": 1.0}, "values": {"default": [0.0, 0.0, 0.0], "mid": [0.3, 0.5, 0.7], "extreme": [0.8, 0.8, 0.8]}},
+        {"name": "transmissionScatterAnisotropy", "type": "float", "setup": {"transmission": 1.0, "transmissionDepth": 1.0, "transmissionScatter": [0.5, 0.5, 0.5]}, "values": {"default": 0.0, "mid": 0.5, "extreme": -0.7}},
+        {"name": "transmissionDispersion", "type": "float", "setup": {"transmission": 1.0, "specularRoughness": 0.05}, "values": {"default": 0.0, "mid": 20.0, "extreme": 60.0}},
+        {"name": "transmissionExtraRoughness", "type": "float", "setup": {"transmission": 1.0, "specularRoughness": 0.1}, "values": {"default": 0.0, "mid": 0.3, "extreme": 0.8}},
+        {"name": "subsurface", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "subsurfaceColor", "type": "color", "setup": {"subsurface": 1.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.4, 0.3], "extreme": [0.2, 0.7, 0.9]}},
+        {"name": "subsurfaceRadius", "type": "color", "setup": {"subsurface": 1.0, "subsurfaceScale": 0.5}, "values": {"default": [1.0, 0.5, 0.25], "mid": [0.4, 0.8, 0.2], "extreme": [0.1, 0.1, 0.9]}},
+        {"name": "subsurfaceScale", "type": "float", "setup": {"subsurface": 1.0}, "values": {"default": 1.0, "mid": 0.2, "extreme": 2.5}},
+        {"name": "subsurfaceAnisotropy", "type": "float", "setup": {"subsurface": 1.0, "subsurfaceScale": 0.5}, "values": {"default": 0.0, "mid": 0.5, "extreme": -0.6}},
+        {"name": "subsurfaceType", "type": "enum", "setup": {"subsurface": 1.0, "subsurfaceScale": 0.5}, "values": {"default": 1, "mid": 0, "extreme": 2}},
+        {"name": "coat", "type": "float", "setup": {"specular": 0.0}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "coatColor", "type": "color", "setup": {"coat": 1.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.5, 0.2], "extreme": [0.2, 0.3, 1.0]}},
+        {"name": "coatRoughness", "type": "float", "setup": {"coat": 1.0}, "values": {"default": 0.1, "mid": 0.4, "extreme": 0.9}},
+        {"name": "coatIOR", "type": "float", "setup": {"coat": 1.0}, "values": {"default": 1.5, "mid": 2.0, "extreme": 3.0}},
+        {"name": "coatAnisotropy", "type": "float", "setup": {"coat": 1.0, "coatRoughness": 0.4}, "values": {"default": 0.0, "mid": 0.5, "extreme": 0.9}},
+        {"name": "coatRotation", "type": "float", "setup": {"coat": 1.0, "coatRoughness": 0.4, "coatAnisotropy": 0.7}, "values": {"default": 0.0, "mid": 0.25, "extreme": 0.5}},
+        {"name": "coatAffectColor", "type": "float", "setup": {"coat": 1.0, "baseColor": [0.6, 0.3, 0.2]}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "coatAffectRoughness", "type": "float", "setup": {"coat": 1.0, "coatRoughness": 0.6, "specularRoughness": 0.1}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "sheen", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "sheenColor", "type": "color", "setup": {"sheen": 1.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.5, 0.2], "extreme": [0.2, 0.8, 1.0]}},
+        {"name": "sheenRoughness", "type": "float", "setup": {"sheen": 1.0}, "values": {"default": 0.3, "mid": 0.6, "extreme": 1.0}},
+        {"name": "thinFilmThickness", "type": "float", "values": {"default": 0.0, "mid": 350.0, "extreme": 900.0}},
+        {"name": "thinFilmIOR", "type": "float", "setup": {"thinFilmThickness": 400.0}, "values": {"default": 1.5, "mid": 2.0, "extreme": 2.8}},
+        {"name": "emission", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 2.0}},
+        {"name": "emissionColor", "type": "color", "setup": {"emission": 0.8}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.4, 0.1], "extreme": [0.1, 0.5, 1.0]}},
+        {"name": "opacity", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [0.5, 0.5, 0.5], "extreme": [0.15, 0.15, 0.15]}},
+        {"name": "thinWalled", "type": "bool", "setup": {"transmission": 1.0}, "values": {"default": false, "extreme": true}}
+      ]
+    },
+    "standardSurface": {
+      "category": "surface",
+      "maya_type": "standardSurface",
+      "rig": "sphere",
+      "base_attrs": {
+        "base": 1.0,
+        "baseColor": [0.5, 0.5, 0.5]
+      },
+      "attributes": [
+        {"name": "base", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "baseColor", "type": "color", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.8, 0.35, 0.15], "extreme": [0.05, 0.95, 0.1]}},
+        {"name": "diffuseRoughness", "type": "float", "setup": {"specular": 0.0}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "metalness", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "specular", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "specularColor", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.6, 0.3], "extreme": [0.1, 0.4, 1.0]}},
+        {"name": "specularRoughness", "type": "float", "values": {"default": 0.2, "mid": 0.5, "extreme": 0.95}},
+        {"name": "specularIOR", "type": "float", "values": {"default": 1.5, "mid": 2.0, "extreme": 3.0}},
+        {"name": "specularAnisotropy", "type": "float", "setup": {"specularRoughness": 0.4}, "values": {"default": 0.0, "mid": 0.5, "extreme": 0.9}},
+        {"name": "specularRotation", "type": "float", "setup": {"specularRoughness": 0.4, "specularAnisotropy": 0.7}, "values": {"default": 0.0, "mid": 0.25, "extreme": 0.5}},
+        {"name": "transmission", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "transmissionColor", "type": "color", "setup": {"transmission": 1.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.8, 0.5, 0.3], "extreme": [0.2, 0.9, 0.4]}},
+        {"name": "transmissionDepth", "type": "float", "setup": {"transmission": 1.0, "transmissionColor": [0.6, 0.3, 0.2]}, "values": {"default": 0.0, "mid": 0.5, "extreme": 2.0}},
+        {"name": "transmissionScatter", "type": "color", "setup": {"transmission": 1.0, "transmissionDepth": 1.0}, "values": {"default": [0.0, 0.0, 0.0], "mid": [0.3, 0.5, 0.7], "extreme": [0.8, 0.8, 0.8]}},
+        {"name": "transmissionScatterAnisotropy", "type": "float", "setup": {"transmission": 1.0, "transmissionDepth": 1.0, "transmissionScatter": [0.5, 0.5, 0.5]}, "values": {"default": 0.0, "mid": 0.5, "extreme": -0.7}},
+        {"name": "transmissionDispersion", "type": "float", "setup": {"transmission": 1.0, "specularRoughness": 0.05}, "values": {"default": 0.0, "mid": 20.0, "extreme": 60.0}},
+        {"name": "transmissionExtraRoughness", "type": "float", "setup": {"transmission": 1.0, "specularRoughness": 0.1}, "values": {"default": 0.0, "mid": 0.3, "extreme": 0.8}},
+        {"name": "subsurface", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "subsurfaceColor", "type": "color", "setup": {"subsurface": 1.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.4, 0.3], "extreme": [0.2, 0.7, 0.9]}},
+        {"name": "subsurfaceRadius", "type": "color", "setup": {"subsurface": 1.0, "subsurfaceScale": 0.5}, "values": {"default": [1.0, 0.5, 0.25], "mid": [0.4, 0.8, 0.2], "extreme": [0.1, 0.1, 0.9]}},
+        {"name": "subsurfaceScale", "type": "float", "setup": {"subsurface": 1.0}, "values": {"default": 1.0, "mid": 0.2, "extreme": 2.5}},
+        {"name": "subsurfaceAnisotropy", "type": "float", "setup": {"subsurface": 1.0, "subsurfaceScale": 0.5}, "values": {"default": 0.0, "mid": 0.5, "extreme": -0.6}},
+        {"name": "subsurfaceType", "type": "enum", "setup": {"subsurface": 1.0, "subsurfaceScale": 0.5}, "values": {"default": 1, "mid": 0, "extreme": 2}},
+        {"name": "coat", "type": "float", "setup": {"specular": 0.0}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "coatColor", "type": "color", "setup": {"coat": 1.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.5, 0.2], "extreme": [0.2, 0.3, 1.0]}},
+        {"name": "coatRoughness", "type": "float", "setup": {"coat": 1.0}, "values": {"default": 0.1, "mid": 0.4, "extreme": 0.9}},
+        {"name": "coatIOR", "type": "float", "setup": {"coat": 1.0}, "values": {"default": 1.5, "mid": 2.0, "extreme": 3.0}},
+        {"name": "coatAnisotropy", "type": "float", "setup": {"coat": 1.0, "coatRoughness": 0.4}, "values": {"default": 0.0, "mid": 0.5, "extreme": 0.9}},
+        {"name": "coatRotation", "type": "float", "setup": {"coat": 1.0, "coatRoughness": 0.4, "coatAnisotropy": 0.7}, "values": {"default": 0.0, "mid": 0.25, "extreme": 0.5}},
+        {"name": "coatAffectColor", "type": "float", "setup": {"coat": 1.0, "baseColor": [0.6, 0.3, 0.2]}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "coatAffectRoughness", "type": "float", "setup": {"coat": 1.0, "coatRoughness": 0.6, "specularRoughness": 0.1}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "sheen", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "sheenColor", "type": "color", "setup": {"sheen": 1.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.5, 0.2], "extreme": [0.2, 0.8, 1.0]}},
+        {"name": "sheenRoughness", "type": "float", "setup": {"sheen": 1.0}, "values": {"default": 0.3, "mid": 0.6, "extreme": 1.0}},
+        {"name": "thinFilmThickness", "type": "float", "values": {"default": 0.0, "mid": 350.0, "extreme": 900.0}},
+        {"name": "thinFilmIOR", "type": "float", "setup": {"thinFilmThickness": 400.0}, "values": {"default": 1.5, "mid": 2.0, "extreme": 2.8}},
+        {"name": "emission", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 2.0}},
+        {"name": "emissionColor", "type": "color", "setup": {"emission": 0.8}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.4, 0.1], "extreme": [0.1, 0.5, 1.0]}},
+        {"name": "opacity", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [0.5, 0.5, 0.5], "extreme": [0.15, 0.15, 0.15]}},
+        {"name": "thinWalled", "type": "bool", "setup": {"transmission": 1.0}, "values": {"default": false, "extreme": true}}
+      ]
+    },
+    "openPBRSurface": {
+      "category": "surface",
+      "maya_type": "openPBRSurface",
+      "rig": "sphere",
+      "base_attrs": {
+        "baseWeight": 1.0,
+        "baseColor": [0.5, 0.5, 0.5]
+      },
+      "attributes": [
+        {"name": "baseWeight", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "baseColor", "type": "color", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.8, 0.35, 0.15], "extreme": [0.05, 0.95, 0.1]}},
+        {"name": "baseDiffuseRoughness", "type": "float", "setup": {"specularWeight": 0.0}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "baseMetalness", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "specularWeight", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "specularColor", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.6, 0.3], "extreme": [0.1, 0.4, 1.0]}},
+        {"name": "specularRoughness", "type": "float", "values": {"default": 0.3, "mid": 0.6, "extreme": 0.95}},
+        {"name": "specularIOR", "type": "float", "values": {"default": 1.5, "mid": 2.0, "extreme": 3.0}},
+        {"name": "specularRoughnessAnisotropy", "type": "float", "setup": {"specularRoughness": 0.4}, "values": {"default": 0.0, "mid": 0.5, "extreme": 0.9}},
+        {"name": "transmissionWeight", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "transmissionColor", "type": "color", "setup": {"transmissionWeight": 1.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.8, 0.5, 0.3], "extreme": [0.2, 0.9, 0.4]}},
+        {"name": "transmissionDepth", "type": "float", "setup": {"transmissionWeight": 1.0, "transmissionColor": [0.6, 0.3, 0.2]}, "values": {"default": 0.0, "mid": 0.5, "extreme": 2.0}},
+        {"name": "transmissionScatter", "type": "color", "setup": {"transmissionWeight": 1.0, "transmissionDepth": 1.0}, "values": {"default": [0.0, 0.0, 0.0], "mid": [0.3, 0.5, 0.7], "extreme": [0.8, 0.8, 0.8]}},
+        {"name": "transmissionScatterAnisotropy", "type": "float", "setup": {"transmissionWeight": 1.0, "transmissionDepth": 1.0, "transmissionScatter": [0.5, 0.5, 0.5]}, "values": {"default": 0.0, "mid": 0.5, "extreme": -0.7}},
+        {"name": "transmissionDispersionScale", "type": "float", "setup": {"transmissionWeight": 1.0, "specularRoughness": 0.05}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "transmissionDispersionAbbeNumber", "type": "float", "setup": {"transmissionWeight": 1.0, "transmissionDispersionScale": 1.0, "specularRoughness": 0.05}, "values": {"default": 20.0, "mid": 40.0, "extreme": 70.0}},
+        {"name": "subsurfaceWeight", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "subsurfaceColor", "type": "color", "setup": {"subsurfaceWeight": 1.0}, "values": {"default": [0.8, 0.8, 0.8], "mid": [0.9, 0.4, 0.3], "extreme": [0.2, 0.7, 0.9]}},
+        {"name": "subsurfaceRadius", "type": "float", "setup": {"subsurfaceWeight": 1.0}, "values": {"default": 1.0, "mid": 0.2, "extreme": 2.5}},
+        {"name": "subsurfaceRadiusScale", "type": "color", "setup": {"subsurfaceWeight": 1.0, "subsurfaceRadius": 0.5}, "values": {"default": [1.0, 0.5, 0.25], "mid": [0.4, 0.8, 0.2], "extreme": [0.1, 0.1, 0.9]}},
+        {"name": "subsurfaceScatterAnisotropy", "type": "float", "setup": {"subsurfaceWeight": 1.0, "subsurfaceRadius": 0.5}, "values": {"default": 0.0, "mid": 0.5, "extreme": -0.6}},
+        {"name": "fuzzWeight", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "fuzzColor", "type": "color", "setup": {"fuzzWeight": 1.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.5, 0.2], "extreme": [0.2, 0.8, 1.0]}},
+        {"name": "fuzzRoughness", "type": "float", "setup": {"fuzzWeight": 1.0}, "values": {"default": 0.5, "mid": 0.2, "extreme": 1.0}},
+        {"name": "coatWeight", "type": "float", "setup": {"specularWeight": 0.0}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "coatColor", "type": "color", "setup": {"coatWeight": 1.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.5, 0.2], "extreme": [0.2, 0.3, 1.0]}},
+        {"name": "coatRoughness", "type": "float", "setup": {"coatWeight": 1.0}, "values": {"default": 0.0, "mid": 0.4, "extreme": 0.9}},
+        {"name": "coatRoughnessAnisotropy", "type": "float", "setup": {"coatWeight": 1.0, "coatRoughness": 0.4}, "values": {"default": 0.0, "mid": 0.5, "extreme": 0.9}},
+        {"name": "coatIOR", "type": "float", "setup": {"coatWeight": 1.0}, "values": {"default": 1.6, "mid": 2.0, "extreme": 3.0}},
+        {"name": "coatDarkening", "type": "float", "setup": {"coatWeight": 1.0, "baseColor": [0.6, 0.3, 0.2]}, "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "thinFilmWeight", "type": "float", "setup": {"thinFilmThickness": 0.4}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "thinFilmThickness", "type": "float", "setup": {"thinFilmWeight": 1.0}, "values": {"default": 0.5, "mid": 0.35, "extreme": 0.9}},
+        {"name": "thinFilmIOR", "type": "float", "setup": {"thinFilmWeight": 1.0, "thinFilmThickness": 0.4}, "values": {"default": 1.4, "mid": 2.0, "extreme": 2.8}},
+        {"name": "emissionLuminance", "type": "float", "values": {"default": 0.0, "mid": 1.0, "extreme": 1000.0}},
+        {"name": "emissionColor", "type": "color", "setup": {"emissionLuminance": 1.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.4, 0.1], "extreme": [0.1, 0.5, 1.0]}},
+        {"name": "geometryOpacity", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.15}},
+        {"name": "geometryThinWalled", "type": "bool", "setup": {"transmissionWeight": 1.0}, "values": {"default": false, "extreme": true}}
+      ]
+    },
+    "lambert": {
+      "category": "surface",
+      "maya_type": "lambert",
+      "rig": "sphere",
+      "base_attrs": {
+        "color": [0.5, 0.5, 0.5]
+      },
+      "attributes": [
+        {"name": "color", "type": "color", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.8, 0.35, 0.15], "extreme": [0.05, 0.95, 0.1]}},
+        {"name": "diffuse", "type": "float", "values": {"default": 0.8, "mid": 0.4, "extreme": 1.0}},
+        {"name": "transparency", "type": "color", "values": {"default": [0.0, 0.0, 0.0], "mid": [0.5, 0.5, 0.5], "extreme": [0.85, 0.85, 0.85]}},
+        {"name": "ambientColor", "type": "color", "values": {"default": [0.0, 0.0, 0.0], "mid": [0.3, 0.3, 0.3], "extreme": [0.8, 0.4, 0.2]}},
+        {"name": "incandescence", "type": "color", "values": {"default": [0.0, 0.0, 0.0], "mid": [0.3, 0.2, 0.1], "extreme": [1.0, 0.5, 0.1]}},
+        {"name": "translucence", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}}
+      ]
+    },
+    "blinn": {
+      "category": "surface",
+      "maya_type": "blinn",
+      "rig": "sphere",
+      "base_attrs": {
+        "color": [0.5, 0.5, 0.5]
+      },
+      "attributes": [
+        {"name": "color", "type": "color", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.8, 0.35, 0.15], "extreme": [0.05, 0.95, 0.1]}},
+        {"name": "diffuse", "type": "float", "values": {"default": 0.8, "mid": 0.4, "extreme": 1.0}},
+        {"name": "transparency", "type": "color", "values": {"default": [0.0, 0.0, 0.0], "mid": [0.5, 0.5, 0.5], "extreme": [0.85, 0.85, 0.85]}},
+        {"name": "incandescence", "type": "color", "values": {"default": [0.0, 0.0, 0.0], "mid": [0.3, 0.2, 0.1], "extreme": [1.0, 0.5, 0.1]}},
+        {"name": "specularColor", "type": "color", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.9, 0.6, 0.3], "extreme": [1.0, 1.0, 1.0]}},
+        {"name": "eccentricity", "type": "float", "values": {"default": 0.3, "mid": 0.6, "extreme": 0.95}},
+        {"name": "specularRollOff", "type": "float", "values": {"default": 0.7, "mid": 0.3, "extreme": 1.0}},
+        {"name": "reflectivity", "type": "float", "setup": {"reflectedColor": [0.8, 0.8, 0.8]}, "values": {"default": 0.5, "mid": 0.1, "extreme": 1.0}},
+        {"name": "reflectedColor", "type": "color", "setup": {"reflectivity": 0.8}, "values": {"default": [0.0, 0.0, 0.0], "mid": [0.5, 0.5, 0.5], "extreme": [0.9, 0.6, 0.3]}}
+      ]
+    },
+    "phong": {
+      "category": "surface",
+      "maya_type": "phong",
+      "rig": "sphere",
+      "base_attrs": {
+        "color": [0.5, 0.5, 0.5]
+      },
+      "attributes": [
+        {"name": "color", "type": "color", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.8, 0.35, 0.15], "extreme": [0.05, 0.95, 0.1]}},
+        {"name": "diffuse", "type": "float", "values": {"default": 0.8, "mid": 0.4, "extreme": 1.0}},
+        {"name": "transparency", "type": "color", "values": {"default": [0.0, 0.0, 0.0], "mid": [0.5, 0.5, 0.5], "extreme": [0.85, 0.85, 0.85]}},
+        {"name": "incandescence", "type": "color", "values": {"default": [0.0, 0.0, 0.0], "mid": [0.3, 0.2, 0.1], "extreme": [1.0, 0.5, 0.1]}},
+        {"name": "specularColor", "type": "color", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.9, 0.6, 0.3], "extreme": [1.0, 1.0, 1.0]}},
+        {"name": "cosinePower", "type": "float", "values": {"default": 20.0, "mid": 5.0, "extreme": 200.0}},
+        {"name": "reflectivity", "type": "float", "setup": {"reflectedColor": [0.8, 0.8, 0.8]}, "values": {"default": 0.5, "mid": 0.1, "extreme": 1.0}},
+        {"name": "reflectedColor", "type": "color", "setup": {"reflectivity": 0.8}, "values": {"default": [0.0, 0.0, 0.0], "mid": [0.5, 0.5, 0.5], "extreme": [0.9, 0.6, 0.3]}}
+      ]
+    },
+    "phongE": {
+      "category": "surface",
+      "maya_type": "phongE",
+      "rig": "sphere",
+      "base_attrs": {
+        "color": [0.5, 0.5, 0.5]
+      },
+      "attributes": [
+        {"name": "color", "type": "color", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.8, 0.35, 0.15], "extreme": [0.05, 0.95, 0.1]}},
+        {"name": "diffuse", "type": "float", "values": {"default": 0.8, "mid": 0.4, "extreme": 1.0}},
+        {"name": "transparency", "type": "color", "values": {"default": [0.0, 0.0, 0.0], "mid": [0.5, 0.5, 0.5], "extreme": [0.85, 0.85, 0.85]}},
+        {"name": "incandescence", "type": "color", "values": {"default": [0.0, 0.0, 0.0], "mid": [0.3, 0.2, 0.1], "extreme": [1.0, 0.5, 0.1]}},
+        {"name": "specularColor", "type": "color", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.9, 0.6, 0.3], "extreme": [1.0, 1.0, 1.0]}},
+        {"name": "roughness", "type": "float", "values": {"default": 0.5, "mid": 0.15, "extreme": 0.95}},
+        {"name": "highlightSize", "type": "float", "values": {"default": 0.5, "mid": 0.1, "extreme": 0.95}},
+        {"name": "whiteness", "type": "color", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.2, 0.5, 0.8], "extreme": [1.0, 1.0, 1.0]}},
+        {"name": "reflectivity", "type": "float", "setup": {"reflectedColor": [0.8, 0.8, 0.8]}, "values": {"default": 0.5, "mid": 0.1, "extreme": 1.0}},
+        {"name": "reflectedColor", "type": "color", "setup": {"reflectivity": 0.8}, "values": {"default": [0.0, 0.0, 0.0], "mid": [0.5, 0.5, 0.5], "extreme": [0.9, 0.6, 0.3]}}
+      ]
+    },
+    "anisotropic": {
+      "category": "surface",
+      "maya_type": "anisotropic",
+      "rig": "sphere",
+      "base_attrs": {
+        "color": [0.5, 0.5, 0.5]
+      },
+      "attributes": [
+        {"name": "color", "type": "color", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.8, 0.35, 0.15], "extreme": [0.05, 0.95, 0.1]}},
+        {"name": "diffuse", "type": "float", "values": {"default": 0.8, "mid": 0.4, "extreme": 1.0}},
+        {"name": "transparency", "type": "color", "values": {"default": [0.0, 0.0, 0.0], "mid": [0.5, 0.5, 0.5], "extreme": [0.85, 0.85, 0.85]}},
+        {"name": "incandescence", "type": "color", "values": {"default": [0.0, 0.0, 0.0], "mid": [0.3, 0.2, 0.1], "extreme": [1.0, 0.5, 0.1]}},
+        {"name": "specularColor", "type": "color", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.9, 0.6, 0.3], "extreme": [1.0, 1.0, 1.0]}},
+        {"name": "roughness", "type": "float", "values": {"default": 0.7, "mid": 0.3, "extreme": 0.95}},
+        {"name": "spreadX", "type": "float", "values": {"default": 13.0, "mid": 3.0, "extreme": 60.0}},
+        {"name": "spreadY", "type": "float", "values": {"default": 3.0, "mid": 13.0, "extreme": 60.0}},
+        {"name": "angle", "type": "float", "values": {"default": 0.0, "mid": 45.0, "extreme": 90.0}},
+        {"name": "fresnelRefractiveIndex", "type": "float", "values": {"default": 20.0, "mid": 3.0, "extreme": 50.0}},
+        {"name": "reflectivity", "type": "float", "setup": {"reflectedColor": [0.8, 0.8, 0.8]}, "values": {"default": 0.5, "mid": 0.1, "extreme": 1.0}},
+        {"name": "reflectedColor", "type": "color", "setup": {"reflectivity": 0.8}, "values": {"default": [0.0, 0.0, 0.0], "mid": [0.5, 0.5, 0.5], "extreme": [0.9, 0.6, 0.3]}}
+      ]
+    },
+    "aiStandardHair": {
+      "category": "hair",
+      "maya_type": "aiStandardHair",
+      "rig": "curves",
+      "base_attrs": {
+        "melanin": 0.3,
+        "melaninRedness": 0.5,
+        "roughness": 0.2
+      },
+      "attributes": [
+        {"name": "base", "type": "float", "setup": {"melanin": 0.0, "baseColor": [0.8, 0.6, 0.4]}, "values": {"default": 1.0, "mid": 0.5, "extreme": 0.1}},
+        {"name": "baseColor", "type": "color", "setup": {"melanin": 0.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.5, 0.5, 0.5], "extreme": [0.15, 0.45, 0.85]}},
+        {"name": "melanin", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.05}},
+        {"name": "melaninRedness", "type": "float", "setup": {"melanin": 0.5}, "values": {"default": 0.5, "mid": 0.0, "extreme": 1.0}},
+        {"name": "melaninRandomize", "type": "float", "setup": {"melanin": 0.5}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "roughness", "type": "float", "values": {"default": 0.2, "mid": 0.5, "extreme": 0.9}},
+        {"name": "roughnessAnisotropic", "type": "bool", "setup": {"roughness": 0.2, "azimuthalRoughness": 0.7}, "values": {"default": false, "extreme": true}},
+        {"name": "azimuthalRoughness", "type": "float", "setup": {"roughness": 0.2, "roughnessAnisotropic": true}, "values": {"default": 0.2, "mid": 0.5, "extreme": 0.9}},
+        {"name": "ior", "type": "float", "values": {"default": 1.55, "mid": 1.2, "extreme": 2.2}},
+        {"name": "shift", "type": "float", "values": {"default": 3.0, "mid": 0.0, "extreme": 12.0}},
+        {"name": "specular", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "specularTint", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.5, 0.2], "extreme": [0.2, 0.4, 1.0]}},
+        {"name": "specular2", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "specular2Tint", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.5, 0.2], "extreme": [0.2, 0.4, 1.0]}},
+        {"name": "transmission", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "transmissionTint", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.5, 0.2], "extreme": [0.2, 0.4, 1.0]}},
+        {"name": "diffuse", "type": "float", "setup": {"diffuseColor": [0.6, 0.45, 0.3]}, "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "diffuseColor", "type": "color", "setup": {"diffuse": 0.8}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.6, 0.45, 0.3], "extreme": [0.15, 0.75, 0.35]}},
+        {"name": "emission", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 2.0}},
+        {"name": "emissionColor", "type": "color", "setup": {"emission": 0.8}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.4, 0.1], "extreme": [0.1, 0.5, 1.0]}},
+        {"name": "opacity", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [0.5, 0.5, 0.5], "extreme": [0.2, 0.2, 0.2]}}
+      ]
+    },
+    "aiStandardVolume": {
+      "category": "volume",
+      "maya_type": "aiStandardVolume",
+      "rig": "volume",
+      "base_attrs": {
+        "density": 1.0,
+        "scatterColor": [0.8, 0.8, 0.8],
+        "emissionMode": 0
+      },
+      "attributes": [
+        {"name": "density", "type": "float", "vdb": "fog_sphere.vdb", "grids": "density", "values": {"default": 1.0, "mid": 0.35, "extreme": 3.0}},
+        {"name": "scatter", "type": "float", "vdb": "fog_sphere.vdb", "grids": "density", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.1}},
+        {"name": "scatterColor", "type": "color", "vdb": "fog_sphere.vdb", "grids": "density", "values": {"default": [0.5, 0.5, 0.5], "mid": [0.9, 0.5, 0.2], "extreme": [0.2, 0.8, 0.9]}},
+        {"name": "scatterAnisotropy", "type": "float", "vdb": "fog_sphere.vdb", "grids": "density", "values": {"default": 0.0, "mid": 0.5, "extreme": -0.6}},
+        {"name": "transparent", "type": "color", "vdb": "fog_sphere.vdb", "grids": "density", "setup": {"scatter": 0.65, "scatterColor": [0.85, 0.85, 0.85]}, "values": {"default": [0.3679, 0.3679, 0.3679], "mid": [0.7, 0.4, 0.2], "extreme": [0.1, 0.8, 0.8]}},
+        {"name": "transparentDepth", "type": "float", "vdb": "fog_sphere.vdb", "grids": "density", "values": {"default": 1.0, "mid": 0.5, "extreme": 3.0}},
+        {"name": "transparentWeight", "type": "float", "vdb": "fog_sphere.vdb", "grids": "density", "values": {"default": 1.0, "mid": 0.5, "extreme": 2.0}},
+        {"name": "emissionMode", "type": "enum", "vdb": "flame.vdb", "grids": "density temperature", "setup": {"density": 0.8, "scatterColor": [0.4, 0.4, 0.4], "blackbodyKelvin": 3500.0}, "values": {"default": 0, "mid": 2, "extreme": 3}},
+        {"name": "emission", "type": "float", "vdb": "fog_sphere.vdb", "grids": "density", "setup": {"emissionMode": 2, "scatterColor": [0.5, 0.5, 0.5]}, "values": {"default": 1.0, "mid": 0.3, "extreme": 3.0}},
+        {"name": "emissionColor", "type": "color", "vdb": "fog_sphere.vdb", "grids": "density", "setup": {"emissionMode": 2, "emission": 1.0}, "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.4, 0.1], "extreme": [0.2, 0.6, 1.0]}},
+        {"name": "temperature", "type": "float", "vdb": "flame.vdb", "grids": "density temperature", "setup": {"emissionMode": 3, "blackbodyKelvin": 3500.0}, "values": {"default": 1.0, "mid": 0.6, "extreme": 1.5}},
+        {"name": "blackbodyKelvin", "type": "float", "vdb": "flame.vdb", "grids": "density temperature", "setup": {"emissionMode": 3, "temperature": 1.0}, "values": {"default": 5000.0, "mid": 2500.0, "extreme": 7500.0}},
+        {"name": "blackbodyIntensity", "type": "float", "vdb": "flame.vdb", "grids": "density temperature", "setup": {"emissionMode": 3, "blackbodyKelvin": 3500.0}, "values": {"default": 1.0, "mid": 0.3, "extreme": 3.0}},
+        {"name": "interpolation", "type": "enum", "vdb": "fog_sphere.vdb", "grids": "density", "values": {"default": 1, "mid": 0, "extreme": 2}}
+      ]
+    },
+    "point": {
+      "category": "light",
+      "maya_type": "pointLight",
+      "rig": "light",
+      "base_attrs": {
+        "intensity": 25.0,
+        "color": [1.0, 1.0, 1.0]
+      },
+      "attributes": [
+        {"name": "intensity", "type": "float", "values": {"default": 25.0, "mid": 10.0, "extreme": 60.0}},
+        {"name": "color", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [1.0, 0.6, 0.3], "extreme": [0.2, 0.5, 1.0]}},
+        {"name": "aiExposure", "type": "float", "values": {"default": 0.0, "mid": 1.0, "extreme": -2.0}},
+        {"name": "aiRadius", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.5}},
+        {"name": "aiNormalize", "type": "bool", "setup": {"aiRadius": 0.6, "intensity": 4.0}, "values": {"default": true, "extreme": false}},
+        {"name": "aiUseColorTemperature", "type": "bool", "setup": {"aiColorTemperature": 3200.0}, "values": {"default": false, "extreme": true}},
+        {"name": "aiColorTemperature", "type": "float", "setup": {"aiUseColorTemperature": true}, "values": {"default": 6500.0, "mid": 3200.0, "extreme": 10000.0}},
+        {"name": "aiDiffuse", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiSpecular", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "emitDiffuse", "type": "bool", "values": {"default": true, "extreme": false}},
+        {"name": "emitSpecular", "type": "bool", "values": {"default": true, "extreme": false}},
+        {"name": "aiCastShadows", "type": "bool", "values": {"default": true, "extreme": false}},
+        {"name": "decayRate", "type": "enum", "values": {"default": 0, "mid": 1, "extreme": 2}}
+      ]
+    },
+    "spot": {
+      "category": "light",
+      "maya_type": "spotLight",
+      "rig": "light",
+      "base_attrs": {
+        "intensity": 40.0,
+        "coneAngle": 50.0,
+        "color": [1.0, 1.0, 1.0]
+      },
+      "attributes": [
+        {"name": "intensity", "type": "float", "values": {"default": 40.0, "mid": 15.0, "extreme": 100.0}},
+        {"name": "color", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [1.0, 0.6, 0.3], "extreme": [0.2, 0.5, 1.0]}},
+        {"name": "aiExposure", "type": "float", "values": {"default": 0.0, "mid": 1.0, "extreme": -2.0}},
+        {"name": "coneAngle", "type": "float", "values": {"default": 50.0, "mid": 24.0, "extreme": 85.0}},
+        {"name": "penumbraAngle", "type": "float", "values": {"default": 0.0, "mid": 10.0, "extreme": -12.0}},
+        {"name": "dropoff", "type": "float", "values": {"default": 0.0, "mid": 4.0, "extreme": 12.0}},
+        {"name": "aiRadius", "type": "float", "values": {"default": 0.0, "mid": 0.4, "extreme": 1.2}},
+        {"name": "aiNormalize", "type": "bool", "setup": {"aiRadius": 0.5, "intensity": 6.0}, "values": {"default": true, "extreme": false}},
+        {"name": "aiUseColorTemperature", "type": "bool", "setup": {"aiColorTemperature": 3200.0}, "values": {"default": false, "extreme": true}},
+        {"name": "aiColorTemperature", "type": "float", "setup": {"aiUseColorTemperature": true}, "values": {"default": 6500.0, "mid": 3200.0, "extreme": 10000.0}},
+        {"name": "aiDiffuse", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiSpecular", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiLensRadius", "type": "float", "values": {"default": 0.0, "mid": 0.3, "extreme": 1.0}},
+        {"name": "aiAspectRatio", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 2.0}},
+        {"name": "aiCastShadows", "type": "bool", "values": {"default": true, "extreme": false}}
+      ]
+    },
+    "area": {
+      "category": "light",
+      "maya_type": "areaLight",
+      "rig": "light",
+      "base_attrs": {
+        "intensity": 25.0,
+        "color": [1.0, 1.0, 1.0]
+      },
+      "attributes": [
+        {"name": "intensity", "type": "float", "values": {"default": 25.0, "mid": 10.0, "extreme": 60.0}},
+        {"name": "color", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [1.0, 0.6, 0.3], "extreme": [0.2, 0.5, 1.0]}},
+        {"name": "aiExposure", "type": "float", "values": {"default": 0.0, "mid": 1.0, "extreme": -2.0}},
+        {"name": "aiNormalize", "type": "bool", "setup": {"intensity": 4.0}, "values": {"default": true, "extreme": false}},
+        {"name": "aiUseColorTemperature", "type": "bool", "setup": {"aiColorTemperature": 3200.0}, "values": {"default": false, "extreme": true}},
+        {"name": "aiColorTemperature", "type": "float", "setup": {"aiUseColorTemperature": true}, "values": {"default": 6500.0, "mid": 3200.0, "extreme": 10000.0}},
+        {"name": "aiSpread", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.15}},
+        {"name": "aiRoundness", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "aiSoftEdge", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "aiDiffuse", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiSpecular", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiCastShadows", "type": "bool", "values": {"default": true, "extreme": false}}
+      ]
+    },
+    "directional": {
+      "category": "light",
+      "maya_type": "directionalLight",
+      "rig": "light",
+      "base_attrs": {
+        "intensity": 1.5,
+        "color": [1.0, 1.0, 1.0]
+      },
+      "attributes": [
+        {"name": "intensity", "type": "float", "values": {"default": 1.5, "mid": 0.5, "extreme": 3.5}},
+        {"name": "color", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [1.0, 0.6, 0.3], "extreme": [0.2, 0.5, 1.0]}},
+        {"name": "aiExposure", "type": "float", "values": {"default": 0.0, "mid": 1.0, "extreme": -2.0}},
+        {"name": "aiAngle", "type": "float", "values": {"default": 0.0, "mid": 5.0, "extreme": 25.0}},
+        {"name": "aiNormalize", "type": "bool", "setup": {"aiAngle": 15.0}, "values": {"default": true, "extreme": false}},
+        {"name": "aiUseColorTemperature", "type": "bool", "setup": {"aiColorTemperature": 3200.0}, "values": {"default": false, "extreme": true}},
+        {"name": "aiColorTemperature", "type": "float", "setup": {"aiUseColorTemperature": true}, "values": {"default": 6500.0, "mid": 3200.0, "extreme": 10000.0}},
+        {"name": "aiDiffuse", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiSpecular", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiCastShadows", "type": "bool", "values": {"default": true, "extreme": false}}
+      ]
+    },
+    "aiAreaLight": {
+      "category": "light",
+      "maya_type": "aiAreaLight",
+      "rig": "light",
+      "base_attrs": {
+        "intensity": 25.0,
+        "color": [1.0, 1.0, 1.0]
+      },
+      "attributes": [
+        {"name": "intensity", "type": "float", "values": {"default": 25.0, "mid": 10.0, "extreme": 60.0}},
+        {"name": "color", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [1.0, 0.6, 0.3], "extreme": [0.2, 0.5, 1.0]}},
+        {"name": "aiExposure", "type": "float", "values": {"default": 0.0, "mid": 1.0, "extreme": -2.0}},
+        {"name": "aiNormalize", "type": "bool", "setup": {"intensity": 4.0}, "values": {"default": true, "extreme": false}},
+        {"name": "aiTranslator", "type": "string_enum", "values": {"default": "quad", "mid": "disk", "extreme": "cylinder"}},
+        {"name": "aiUseColorTemperature", "type": "bool", "setup": {"aiColorTemperature": 3200.0}, "values": {"default": false, "extreme": true}},
+        {"name": "aiColorTemperature", "type": "float", "setup": {"aiUseColorTemperature": true}, "values": {"default": 6500.0, "mid": 3200.0, "extreme": 10000.0}},
+        {"name": "aiSpread", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.15}},
+        {"name": "aiRoundness", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "aiSoftEdge", "type": "float", "values": {"default": 0.0, "mid": 0.5, "extreme": 1.0}},
+        {"name": "aiDiffuse", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiSpecular", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiCastShadows", "type": "bool", "values": {"default": true, "extreme": false}}
+      ]
+    },
+    "aiSkyDomeLight": {
+      "category": "light",
+      "maya_type": "aiSkyDomeLight",
+      "rig": "light",
+      "base_attrs": {
+        "intensity": 0.8,
+        "color": [1.0, 1.0, 1.0]
+      },
+      "attributes": [
+        {"name": "intensity", "type": "float", "values": {"default": 0.8, "mid": 0.3, "extreme": 2.0}},
+        {"name": "color", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [0.9, 0.6, 0.3], "extreme": [0.2, 0.5, 1.0]}},
+        {"name": "aiExposure", "type": "float", "values": {"default": 0.0, "mid": 1.0, "extreme": -2.0}},
+        {"name": "aiUseColorTemperature", "type": "bool", "setup": {"aiColorTemperature": 3200.0}, "values": {"default": false, "extreme": true}},
+        {"name": "aiColorTemperature", "type": "float", "setup": {"aiUseColorTemperature": true}, "values": {"default": 6500.0, "mid": 3200.0, "extreme": 10000.0}},
+        {"name": "format", "type": "enum", "use_hdr": true, "values": {"default": 2, "mid": 1, "extreme": 0}},
+        {"name": "aiDiffuse", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiSpecular", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiCastShadows", "type": "bool", "values": {"default": true, "extreme": false}}
+      ]
+    },
+    "aiMeshLight": {
+      "category": "light",
+      "maya_type": "aiMeshLight",
+      "rig": "light",
+      "base_attrs": {
+        "intensity": 25.0,
+        "color": [1.0, 1.0, 1.0]
+      },
+      "attributes": [
+        {"name": "intensity", "type": "float", "values": {"default": 25.0, "mid": 10.0, "extreme": 60.0}},
+        {"name": "color", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [1.0, 0.6, 0.3], "extreme": [0.2, 0.5, 1.0]}},
+        {"name": "aiExposure", "type": "float", "values": {"default": 0.0, "mid": 1.0, "extreme": -2.0}},
+        {"name": "aiNormalize", "type": "bool", "setup": {"intensity": 4.0}, "values": {"default": true, "extreme": false}},
+        {"name": "aiUseColorTemperature", "type": "bool", "setup": {"aiColorTemperature": 3200.0}, "values": {"default": false, "extreme": true}},
+        {"name": "aiColorTemperature", "type": "float", "setup": {"aiUseColorTemperature": true}, "values": {"default": 6500.0, "mid": 3200.0, "extreme": 10000.0}},
+        {"name": "showOriginalMesh", "type": "bool", "values": {"default": false, "extreme": true}},
+        {"name": "lightVisible", "type": "bool", "values": {"default": false, "extreme": true}},
+        {"name": "aiDiffuse", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiSpecular", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiCastShadows", "type": "bool", "values": {"default": true, "extreme": false}}
+      ]
+    },
+    "aiPhotometricLight": {
+      "category": "light",
+      "maya_type": "aiPhotometricLight",
+      "rig": "light",
+      "base_attrs": {
+        "intensity": 1.0,
+        "color": [1.0, 1.0, 1.0]
+      },
+      "attributes": [
+        {"name": "intensity", "type": "float", "values": {"default": 1.0, "mid": 0.4, "extreme": 2.5}},
+        {"name": "color", "type": "color", "values": {"default": [1.0, 1.0, 1.0], "mid": [1.0, 0.6, 0.3], "extreme": [0.2, 0.5, 1.0]}},
+        {"name": "aiExposure", "type": "float", "values": {"default": 0.0, "mid": 1.0, "extreme": -2.0}},
+        {"name": "aiRadius", "type": "float", "values": {"default": 0.0, "mid": 0.3, "extreme": 0.8}},
+        {"name": "aiNormalize", "type": "bool", "setup": {"aiRadius": 0.4}, "values": {"default": true, "extreme": false}},
+        {"name": "aiUseColorTemperature", "type": "bool", "setup": {"aiColorTemperature": 3200.0}, "values": {"default": false, "extreme": true}},
+        {"name": "aiColorTemperature", "type": "float", "setup": {"aiUseColorTemperature": true}, "values": {"default": 6500.0, "mid": 3200.0, "extreme": 10000.0}},
+        {"name": "aiDiffuse", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiSpecular", "type": "float", "values": {"default": 1.0, "mid": 0.5, "extreme": 0.0}},
+        {"name": "aiCastShadows", "type": "bool", "values": {"default": true, "extreme": false}}
+      ]
+    }
+  },
+  "pairs": [
+    {"id": "ai_metalness_x_specular", "node": "aiStandardSurface", "lighting": "dome", "label": "metalness x specular", "attrs": {"metalness": 0.8, "specular": 0.5}},
+    {"id": "ai_metalness_x_specularColor", "node": "aiStandardSurface", "lighting": "dome", "label": "metalness x specularColor", "attrs": {"metalness": 1.0, "specularColor": [0.95, 0.75, 0.3]}},
+    {"id": "ai_metalness_x_specularRoughness", "node": "aiStandardSurface", "lighting": "dome", "label": "metalness x specularRoughness", "attrs": {"metalness": 0.5, "specularRoughness": 0.6}},
+    {"id": "ai_coat_x_coatRoughness", "node": "aiStandardSurface", "lighting": "dome", "label": "coat x coatRoughness", "attrs": {"coat": 1.0, "coatRoughness": 0.4}},
+    {"id": "ai_coat_x_specularRoughness", "node": "aiStandardSurface", "lighting": "dome", "label": "coat x specularRoughness", "attrs": {"coat": 1.0, "specularRoughness": 0.6}},
+    {"id": "ai_coat_x_coatColor", "node": "aiStandardSurface", "lighting": "distant_30", "label": "coat x coatColor", "attrs": {"coat": 1.0, "coatColor": [0.8, 0.2, 0.1]}},
+    {"id": "ai_coat_x_metalness", "node": "aiStandardSurface", "lighting": "dome", "label": "coat x metalness", "attrs": {"coat": 1.0, "metalness": 1.0}},
+    {"id": "ai_transmission_x_thinWalled", "node": "aiStandardSurface", "lighting": "dome", "label": "transmission x thinWalled", "attrs": {"transmission": 1.0, "thinWalled": true}},
+    {"id": "ai_transmission_x_specularRoughness", "node": "aiStandardSurface", "lighting": "dome", "label": "transmission x specularRoughness", "attrs": {"transmission": 1.0, "specularRoughness": 0.35}},
+    {"id": "ai_transmission_x_specularIOR", "node": "aiStandardSurface", "lighting": "dome", "label": "transmission x specularIOR", "attrs": {"transmission": 1.0, "specularIOR": 1.8}},
+    {"id": "ai_subsurface_x_subsurfaceScale", "node": "aiStandardSurface", "lighting": "distant_30", "label": "subsurface x subsurfaceScale", "attrs": {"subsurface": 1.0, "subsurfaceScale": 0.5}},
+    {"id": "ai_subsurface_x_subsurfaceRadius", "node": "aiStandardSurface", "lighting": "distant_30", "label": "subsurface x subsurfaceRadius", "attrs": {"subsurface": 0.7, "subsurfaceRadius": [1.0, 0.35, 0.15]}},
+    {"id": "ai_sheen_x_sheenRoughness", "node": "aiStandardSurface", "lighting": "distant_70", "label": "sheen x sheenRoughness", "attrs": {"sheen": 1.0, "sheenRoughness": 0.6}},
+    {"id": "ai_diffuseRoughness_x_specular", "node": "aiStandardSurface", "lighting": "distant_70", "label": "diffuseRoughness x specular", "attrs": {"diffuseRoughness": 0.8, "specular": 0.5}},
+    {"id": "ai_thinFilmThickness_x_thinFilmIOR", "node": "aiStandardSurface", "lighting": "dome", "label": "thinFilmThickness x thinFilmIOR", "attrs": {"thinFilmThickness": 450.0, "thinFilmIOR": 2.0}},
+    {"id": "ai_anisotropy_x_roughness", "node": "aiStandardSurface", "lighting": "distant_30", "label": "specularAnisotropy x specularRoughness", "attrs": {"specularAnisotropy": 0.7, "specularRoughness": 0.35}},
+    {"id": "openpbr_coat_x_specularRoughness", "node": "openPBRSurface", "lighting": "dome", "label": "coatWeight x specularRoughness", "attrs": {"coatWeight": 1.0, "specularRoughness": 0.25}},
+    {"id": "openpbr_fuzz_x_fuzzRoughness", "node": "openPBRSurface", "lighting": "distant_70", "label": "fuzzWeight x fuzzRoughness", "attrs": {"fuzzWeight": 1.0, "fuzzRoughness": 0.6}},
+    {"id": "openpbr_transmission_x_thinWalled", "node": "openPBRSurface", "lighting": "dome", "label": "transmissionWeight x geometryThinWalled", "attrs": {"transmissionWeight": 1.0, "geometryThinWalled": true}},
+    {"id": "openpbr_subsurface_x_radius", "node": "openPBRSurface", "lighting": "distant_30", "label": "subsurfaceWeight x subsurfaceRadius", "attrs": {"subsurfaceWeight": 1.0, "subsurfaceRadius": 0.5}},
+    {"id": "hair_melanin_x_roughness", "node": "aiStandardHair", "lighting": "distant_30", "label": "melanin x roughness", "attrs": {"melanin": 0.5, "roughness": 0.4}},
+    {"id": "spot_coneAngle_x_dropoff", "node": "spot", "lighting": "self", "label": "coneAngle x dropoff", "attrs": {"coneAngle": 45.0, "dropoff": 6.0}}
+  ],
+  "subsets": {
+    "first20": [
+      "aiStandardSurface__base__default__distant_30",
+      "aiStandardSurface__baseColor__mid__distant_30",
+      "aiStandardSurface__diffuseRoughness__mid__distant_70",
+      "aiStandardSurface__diffuseRoughness__extreme__distant_70",
+      "aiStandardSurface__metalness__mid__dome",
+      "aiStandardSurface__metalness__extreme__dome",
+      "aiStandardSurface__specular__mid__distant_30",
+      "aiStandardSurface__specular__extreme__distant_30",
+      "aiStandardSurface__specularRoughness__default__distant_30",
+      "aiStandardSurface__specularRoughness__mid__distant_30",
+      "aiStandardSurface__specularRoughness__extreme__dome",
+      "aiStandardSurface__specularIOR__extreme__distant_30",
+      "aiStandardSurface__coat__mid__dome",
+      "aiStandardSurface__coat__extreme__dome",
+      "aiStandardSurface__coatRoughness__mid__dome",
+      "aiStandardSurface__transmission__extreme__dome",
+      "aiStandardSurface__subsurface__extreme__distant_30",
+      "aiStandardSurface__sheen__extreme__distant_70",
+      "aiStandardSurface__emission__mid__distant_30",
+      "pair__ai_coat_x_specularRoughness__dome"
+    ],
+    "pinned40": [
+      "aiStandardSurface__base__default__distant_30",
+      "aiStandardSurface__diffuseRoughness__extreme__distant_70",
+      "aiStandardSurface__specularRoughness__mid__distant_30",
+      "aiStandardSurface__coat__extreme__dome",
+      "aiStandardSurface__metalness__extreme__dome",
+      "aiStandardSurface__transmission__extreme__dome",
+      "aiStandardSurface__subsurface__extreme__distant_30",
+      "aiStandardSurface__sheen__extreme__distant_70",
+      "aiStandardSurface__thinFilmThickness__mid__dome",
+      "aiStandardSurface__opacity__mid__distant_30",
+      "standardSurface__diffuseRoughness__extreme__distant_70",
+      "standardSurface__specularRoughness__mid__distant_30",
+      "standardSurface__coat__extreme__dome",
+      "standardSurface__metalness__extreme__dome",
+      "openPBRSurface__baseDiffuseRoughness__extreme__distant_70",
+      "openPBRSurface__baseMetalness__extreme__dome",
+      "openPBRSurface__coatWeight__extreme__dome",
+      "openPBRSurface__fuzzWeight__extreme__distant_70",
+      "openPBRSurface__transmissionWeight__extreme__dome",
+      "lambert__diffuse__mid__distant_30",
+      "blinn__eccentricity__mid__distant_30",
+      "phong__cosinePower__mid__distant_30",
+      "phongE__roughness__mid__distant_30",
+      "anisotropic__roughness__mid__distant_30",
+      "aiStandardHair__melanin__mid__distant_30",
+      "aiStandardHair__roughness__mid__dome",
+      "aiStandardVolume__density__default__dome",
+      "aiStandardVolume__scatterAnisotropy__mid__distant_70",
+      "point__aiRadius__mid__self",
+      "spot__dropoff__mid__self",
+      "area__aiExposure__mid__self",
+      "directional__aiAngle__mid__self",
+      "aiAreaLight__aiTranslator__mid__self",
+      "aiSkyDomeLight__color__mid__self",
+      "aiMeshLight__aiNormalize__extreme__self",
+      "aiPhotometricLight__intensity__default__self",
+      "pair__ai_metalness_x_specular__dome",
+      "pair__ai_transmission_x_thinWalled__dome",
+      "pair__ai_subsurface_x_subsurfaceScale__distant_30",
+      "pair__openpbr_coat_x_specularRoughness__dome"
+    ]
+  },
+  "mutations": {
+    "diffuse_roughness_sign": {
+      "description": "Drop the negative sign on aiStandardSurface/standardSurface diffuse_roughness (selects OpenPBR EON instead of Arnold qualitative Oren-Nayar).",
+      "sentinel_cases": [
+        "aiStandardSurface__diffuseRoughness__extreme__distant_70",
+        "aiStandardSurface__diffuseRoughness__mid__distant_70",
+        "standardSurface__diffuseRoughness__extreme__distant_70"
+      ]
+    },
+    "specular_roughness_squared": {
+      "description": "Square standard_to_principled roughness (0.5 -> 0.25, 0.2 -> 0.04).",
+      "sentinel_cases": [
+        "aiStandardSurface__specularRoughness__mid__distant_30",
+        "aiStandardSurface__specularRoughness__default__distant_30",
+        "standardSurface__specularRoughness__mid__distant_30"
+      ]
+    },
+    "coat_weight_dropped": {
+      "description": "Force standard_to_principled coat_weight to 0.0 (drops clearcoat lobe).",
+      "sentinel_cases": [
+        "aiStandardSurface__coat__extreme__dome",
+        "aiStandardSurface__coat__mid__dome",
+        "standardSurface__coat__extreme__dome"
+      ]
+    }
+  }
+}

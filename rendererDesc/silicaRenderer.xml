@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<!DOCTYPE renderer SYSTEM "renderer.dtd">
+<!-- Moldavite Maya Command-Line Batch Renderer Description -->
+<renderer desc="Moldavite">
+    <melheader s='python("import silica_maya; silica_maya.ensure_globals_node()");'/>
+    <meltrailer s='python("import silica_maya; silica_maya.render_sequence_from_settings(background=False)");'/>
+    <attrString n="im" s="silicaGlobals.outputName" t="string" h="Output image filename prefix"/>
+    <attrString n="rd" s="silicaGlobals.outputDir" t="path" h="Output directory path"/>
+    <attr n="s" s="defaultRenderGlobals.startFrame" t="float" h="Start frame"/>
+    <attr n="e" s="defaultRenderGlobals.endFrame" t="float" h="End frame"/>
+    <attr n="b" s="defaultRenderGlobals.byFrameStep" t="float" h="Frame step"/>
+    <attr n="x" s="defaultResolution.width" t="int" h="Image width in pixels"/>
+    <attr n="y" s="defaultResolution.height" t="int" h="Image height in pixels"/>
+    <attr n="spp" s="silicaGlobals.pixelSamplesSqrt" t="int" h="Square root of pixel samples (2 yields 4 spp)"/>
+    <attr n="engine" s="silicaGlobals.renderEngine" t="int" h="Ignored (kept for old scripts): Moldavite renders with Cycles"/>
+</renderer>

@@ -1,0 +1,39 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    doc = """verify_release_gui.py's USD proxy stage: a red sphere left of the scene's Maya sphere (radius 1.5 at the
+origin), seen by the test camera (z = 8) before and after each step: the camera moves (translateY 0.4 / 0.9,
+translateX +-0.6) and the proxy move of +5 in X (to x = 2.5, right of the Maya sphere). Static: no time samples."""
+    metersPerUnit = 0.01
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Sphere "ball" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 0.6
+        color3f[] primvars:displayColor = [(0.8, 0.02, 0.02)]
+        rel material:binding = </World/Looks/red>
+        double3 xformOp:translate = (-2.5, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Scope "Looks"
+    {
+        def Material "red"
+        {
+            token outputs:surface.connect = </World/Looks/red/pbr.outputs:surface>
+
+            def Shader "pbr"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.8, 0.02, 0.02)
+                float inputs:roughness = 0.5
+                token outputs:surface
+            }
+        }
+    }
+}
