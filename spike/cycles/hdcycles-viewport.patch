@@ -7686,10 +7686,33 @@ index 82f2de8..6dce86c 100644
      if (precision == 0) {
        metadata.type = IMAGE_DATA_TYPE_NANOVDB_FPN;
 diff --git a/src/kernel/svm/closure.h b/src/kernel/svm/closure.h
-index 81d7283..d88decb 100644
+index 81d7283..bf3776f 100644
 --- a/src/kernel/svm/closure.h
 +++ b/src/kernel/svm/closure.h
-@@ -445,13 +445,28 @@ ccl_device
+@@ -119,10 +119,20 @@ principled_bsdf_emission(KernelGlobals kg,
+ 
+   if (sheen_weight > CLOSURE_WEIGHT_CUTOFF) {
+     const float3 sheen_tint = max(stack_load(stack, data.sheen_tint), zero_float3());
+-    const float sheen_roughness = saturatef(stack_load(stack, data.sheen_roughness));
++    /* Silica convention: a negative sheen_roughness is OpenPBR fuzz, with roughness saturatef(-raw),
++     * on the smooth shading normal: Arnold's openpbr_surface fuzz follows neither the base nor the
++     * coat normal map (kick, at coat weight 0 and 1). Zero or positive values keep Cycles' mix of
++     * the base and coat normals by the coat weight (Arnold's Standard Surface sheen follows the base
++     * normal). */
++    const float raw_sheen_roughness = stack_load(stack, data.sheen_roughness);
++    const bool fuzz_unbumped = raw_sheen_roughness < 0.0f;
++    const float sheen_roughness = saturatef(fuzz_unbumped ? -raw_sheen_roughness :
++                                                            raw_sheen_roughness);
+     const float3 coat_normal = safe_normalize_fallback(
+         stack_load_float3_default(stack, data.coat_normal_offset, N), sd->N);
+-    const float3 sheen_N = safe_normalize(mix(N, coat_normal, saturatef(coat_weight)));
++    const float3 sheen_N = fuzz_unbumped ?
++                               sd->N :
++                               safe_normalize(mix(N, coat_normal, saturatef(coat_weight)));
+ 
+     const Spectrum closure_weight = sheen_weight * rgb_to_spectrum(sheen_tint) * weight;
+     const Spectrum albedo = bsdf_sheen_setup(kg, sd, closure_weight, sheen_N, sheen_roughness);
+@@ -445,13 +455,28 @@ ccl_device
        const float subsurface_weight = 0.0f;
  #endif
  
@@ -7722,7 +7745,7 @@ index 81d7283..d88decb 100644
        }
  
        break;
-@@ -1337,7 +1352,10 @@ ccl_device_noinline void svm_node_principled_volume(
+@@ -1337,7 +1362,10 @@ ccl_device_noinline void svm_node_principled_volume(
      /* Add flame temperature from attribute if available. */
      const AttributeDescriptor attr_temperature = find_attribute(kg, sd, node.attr_temperature);
      if (is_attribute_found(attr_temperature)) {
@@ -12495,3 +12518,39 @@ index ed9525f..1047af8 100644
    sd->dP = 0.5f * (len(sd->dPdu) + len(sd->dPdv));
  #endif
  }
+diff --git a/src/kernel/closure/bsdf.h b/src/kernel/closure/bsdf.h
+index b8d72a5..7441a37 100644
+--- a/src/kernel/closure/bsdf.h
++++ b/src/kernel/closure/bsdf.h
+@@ -125,9 +125,29 @@ ccl_device_inline float bump_shadowing_term(const ccl_private ShaderData *sd,
+     return 0.0f;
+   }
+ 
+-  /* The above test applies to all closures, but the softening only applies to diffuse ones. */
++  /* The above test applies to all closures, the softening below depends on the closure. */
+   if (!is_diffuse) {
+-    return 1.0f;
++    /* Silica: the specular (non-diffuse) lobes get the shadow terminator term of Chiang, Li and
++     * Burley 2019, "Taming the Shadow Terminator": g = min(1, |Ns.I| / (|N.I| |Ns.N|)), smoothed to
++     * -g^3 + g^2 + g. Arnold attenuates them on a bump or normal map like this (kick, a constant
++     * tangent-space normal on a sphere under a white dome: 0.49 at a 39 degree tilt, roughness
++     * 0.45); upstream Cycles had no term for them, which made steep normal maps up to 2x brighter.
++     * Reflections only (I in front of both the smoothed and the bumped normal), with bump map
++     * correction on, and only for a real bump: a closure normal within 0.26 degrees of the smoothed
++     * normal, or of the smoothed normal as Cycles lifts it for a glossy closure at a grazing view
++     * (ensure_valid_specular_reflection, no bump at all), keeps the lobe as it was. */
++    if ((sd->shader_flag & SD_USE_BUMP_MAP_CORRECTION) == 0 || cosNsI <= 0.0f || cosNI <= 0.0f ||
++        fabsf(cosNsN) > 0.99999f)
++    {
++      return 1.0f;
++    }
++    if (!isequal(sd->Ng, sd->N) &&
++        dot(ensure_valid_specular_reflection(sd->Ng, sd->wi, sd->N), sc->N) > 0.99999f)
++    {
++      return 1.0f;
++    }
++    const float g = fminf(1.0f, cosNsI / fmaxf(cosNI * fabsf(cosNsN), 1e-6f));
++    return g * (1.0f + g - g * g);
+   }
+ 
+   /* When bump map correction is not used do skip the smoothing. */

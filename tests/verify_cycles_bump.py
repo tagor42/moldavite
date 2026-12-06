@@ -10,13 +10,17 @@ compares the bump contribution D = bump - flat (Rec.709 luminance, the lit area 
   * the flat ratio: the same object without the network, so a change in a material that has no bump shows here.
 Cases: skin pores (SSS skin, bump and normal map, directional and dome), fabric normal maps (strength 1 and 2), leather
 with a coat normal, a procedural ramp bump, and a plane with an eggcrate height map swept over the bump depth, the
-texture resolution (128 - 2048 px), the bit depth (8 / 16), the object scale (0.2 - 5) and the UV repeat. The textures
-are generated here (tests/bump_textures.py).
+texture resolution (128 - 2048 px), the bit depth (8 / 16), the object scale (0.2 - 5) and the UV repeat; a constant
+tilted normal map (a steep normal map's slope everywhere) on a specular-only sphere and on OpenPBR fuzz alone, on the
+base and on the coat normal. The textures are generated here (tests/bump_textures.py).
 
 What the mapping does (cycles_graph_procedural.py, cycles_materials.py): a bump2d / aiBump2d height is a Cycles bump in
 object space (use_object_space) with distance = bumpDepth, because Arnold displaces along the object-space normal; an
 aiNormalMap strength is not capped (Arnold blends the normal with the unperturbed one, also above 1); a coat normal
-follows its own network; the subsurface lobe of Standard Surface ignores the bump in Arnold, so it does here.
+follows its own network; the subsurface lobe of Standard Surface ignores the bump in Arnold, so it does here. Moldavite's
+Cycles kernel (hdcycles-viewport.patch) gives the specular lobes over a bump or normal map Arnold's shadow terminator term
+(Chiang et al. 2019; upstream Cycles had none: a 39 degree tilt was 1.5x Arnold's under the dome), and OpenPBR fuzz
+follows no normal map, as in Arnold (a negative sheen_roughness, see cycles_materials.py).
 
 Refresh the reference with SILICA_ARNOLD_REFRESH=1 mayapy tests/verify_cycles_bump.py. The normal run reads it
 without invoking kick.
@@ -62,6 +66,9 @@ CLOTH = {"baseColor": [0.4, 0.15, 0.1], "specular": 0.2, "specularRoughness": 0.
 LEATHER = {"baseColor": [0.25, 0.12, 0.06], "specular": 0.5, "specularRoughness": 0.5, "coat": 1.0,
            "coatRoughness": 0.15}
 SPHERE = {"geo": "sphere", "size": 2.0}
+SPECULAR_ONLY = {"base": 0.0, "baseColor": [0.0, 0.0, 0.0], "specular": 1.0}
+FUZZ_ONLY = {"baseWeight": 0.0, "baseColor": [0.0, 0.0, 0.0], "specularWeight": 0.0, "fuzzWeight": 1.0,
+             "fuzzColor": [1.0, 1.0, 1.0], "fuzzRoughness": 0.5}
 
 
 def pores(**extra):
@@ -74,6 +81,11 @@ def weave(**extra):
 
 def egg(**extra):
     return {"pattern": "eggcrate", "k": 4, "res": 512, "bits": 8, **extra}
+
+
+def tilt(degrees):
+    """A constant tangent-space normal tilted by degrees (azimuth 225: towards -u, -v)."""
+    return {"pattern": "tilt", "tilt": degrees, "azimuth": 225, "res": 16, "bits": 16}
 
 
 CASES: dict = {}
@@ -106,6 +118,15 @@ case("bump_plane_16_bit", **PLANE, net={"kind": "bump", "tex": egg(bits=16), "de
 case("bump_plane_size_0_2", **PLANE, size=0.2, net={"kind": "bump", "tex": egg(), "depth": 0.05})
 case("bump_plane_size_5", **PLANE, size=5.0, net={"kind": "bump", "tex": egg(), "depth": 0.05})
 case("bump_plane_uv_repeat_3", **PLANE, net={"kind": "bump", "tex": egg(), "depth": 0.05, "repeat": [3, 3]})
+case("specular_normal_tilt39_dome", **SPHERE, light=DOME, attrs={**SPECULAR_ONLY, "specularRoughness": 0.45},
+     net={"kind": "ainormal", "tex": tilt(39)})
+case("specular_normal_tilt20_rough02_dome", **SPHERE, light=DOME, attrs={**SPECULAR_ONLY, "specularRoughness": 0.2},
+     net={"kind": "ainormal", "tex": tilt(20)})
+case("fuzz_normal_tilt39_dome", **SPHERE, light=DOME, shader="openPBRSurface", attrs=FUZZ_ONLY,
+     net={"kind": "ainormal", "tex": tilt(39)})
+case("fuzz_coat_normal_tilt39_dome", **SPHERE, light=DOME, shader="openPBRSurface",
+     attrs={**FUZZ_ONLY, "coatWeight": 0.0}, coat_net={"kind": "ainormal", "tex": tilt(39)},
+     coat_attr="geometryCoatNormal")
 
 # Measured on 6 Dec 2026 (kick 7.5.4, Cycles Metal; about 1.5x headroom for run-to-run noise). Before this mapping, same
 # rig: skin pores (bump, normal map) 1.77 / 1.42 times Arnold's contrast at a correlation of 0.70 / 0.79 under a
@@ -126,6 +147,9 @@ BANDS: dict = {
     "bump_plane_size_0_2": dict(std=(0.95, 1.20), bias=0.05),
     "bump_plane_depth_0_3": dict(std=(0.95, 1.30), bias=0.10),
     "bump_plane_uv_repeat_3": dict(std=(0.95, 1.25), bias=0.10),
+    # OpenPBR fuzz: Arnold's D is zero (noise only), so only the level is compared.
+    "fuzz_normal_tilt39_dome": dict(level=True, bias=0.02),
+    "fuzz_coat_normal_tilt39_dome": dict(level=True, bias=0.02),
 }
 
 
@@ -177,6 +201,11 @@ def png_or_exr(texdir, tex, uv_size, oiiotool):
     bits = tex.get("bits", 8)
     path = Path(texdir) / f"{tex['pattern']}_{tex['kind']}_{tex['res']}_{bits}_{name}.{'exr' if bits == 32 else 'png'}"
     if path.exists():
+        return path
+    if tex["pattern"] == "tilt":
+        t, a = math.radians(tex["tilt"]), math.radians(tex["azimuth"])
+        normal = np.array([math.sin(t) * math.cos(a), math.sin(t) * math.sin(a), math.cos(t)])
+        texgen.write_png(path, np.broadcast_to(texgen.encode_normals(normal), (tex["res"], tex["res"], 3)), bits)
         return path
     kwargs = {k: tex[k] for k in ("k", "cells", "radius", "seed") if k in tex}
     height, hu, hv = texgen.PATTERNS[tex["pattern"]](tex["res"], **kwargs)
@@ -286,7 +315,7 @@ def build_scene(cmds, silica, spec, texdir, table, dome_hdr, oiiotool, *, bumped
     else:
         obj = cmds.polySphere(name="BumpObj", radius=size / 2, subdivisionsAxis=96, subdivisionsHeight=64,
                               constructionHistory=False)[0]
-    material = cmds.shadingNode("aiStandardSurface", asShader=True, name="BumpMat")
+    material = cmds.shadingNode(spec.get("shader", "aiStandardSurface"), asShader=True, name="BumpMat")
     group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="BumpSG")
     cmds.connectAttr(f"{material}.outColor", f"{group}.surfaceShader", force=True)
     cmds.sets(obj, edit=True, forceElement=group)
@@ -297,8 +326,8 @@ def build_scene(cmds, silica, spec, texdir, table, dome_hdr, oiiotool, *, bumped
         cmds.connectAttr(build_net(cmds, spec["net"], texdir, uv_size, oiiotool), f"{material}.normalCamera",
                          force=True)
     if bumped and spec.get("coat_net"):
-        cmds.connectAttr(build_net(cmds, spec["coat_net"], texdir, uv_size, oiiotool), f"{material}.coatNormal",
-                         force=True)
+        cmds.connectAttr(build_net(cmds, spec["coat_net"], texdir, uv_size, oiiotool),
+                         f"{material}.{spec.get('coat_attr', 'coatNormal')}", force=True)
     light = spec["light"]
     if light["kind"] == "dir":
         theta, phi = math.radians(light["theta"]), math.radians(light.get("phi", 0))
@@ -395,7 +424,9 @@ def verify(cmds, root, args):
         bands = {**DEFAULT, **BANDS.get(name, {})}
         constant = bool(bands.get("constant"))
         ok = bands["flat"][0] <= flat_ratio <= bands["flat"][1] and abs(measured["bias"]) <= bands["bias"]
-        if constant:
+        if bands.get("level"):
+            pass
+        elif constant:
             ok = ok and bands["mean"][0] <= measured["mean"] <= bands["mean"][1]
         else:
             ok = (ok and bands["std"][0] <= measured["std"] <= bands["std"][1]

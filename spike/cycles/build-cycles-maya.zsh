@@ -40,7 +40,11 @@
 # ~10 GB; a waiting generation notices a scene cancel). All for the viewport's own session only,
 # never the final-frame driver's. Displacement reads the finest mip level of a .tx (zero UV
 # differentials in kernel/geom/shader_data.h shader_setup_from_displace; upstream filtered by the
-# triangle size, so the viewport displaced a blurred map unlike the untiled final frame). Then
+# triangle size, so the viewport displaced a blurred map unlike the untiled final frame). The
+# kernel also carries Moldavite's Arnold matches (both sessions): Arnold's Oren-Nayar for a negative
+# diffuse_roughness, the shadow terminator term of Chiang et al. 2019 on the specular lobes over a
+# bump or normal map (kernel/closure/bsdf.h), and OpenPBR fuzz on the unbumped normal for a negative
+# sheen_roughness (kernel/svm/closure.h). Then
 # cycles-final-driver.patch: the silica-cycles-render final-frame driver (USD stage -> beauty, AOVs,
 # Cryptomatte and light-group EXRs at the plugin's paths; --serve keeps the session for Auto-IPR),
 # USD material paths as Cycles shader names (Cryptomatte material names), face-varying and uniform

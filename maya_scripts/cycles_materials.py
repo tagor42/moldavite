@@ -359,6 +359,12 @@ def _optional(get, attr, default):
 #    Those differences are open items.
 # OpenPBR fuzz is Zeltner's model in Arnold too (the same roughness and weight, ratio 1.00 on a sheen-only
 # sphere at roughness 0.5-1) and stays a direct copy.
+# Normals: Arnold's Standard Surface sheen follows the base normal (normalCamera); OpenPBR fuzz follows no normal
+# map at all, neither the base nor the coat normal (kick, fuzz alone on a sphere with a constant tangent-space
+# normal tilted 39 degrees, on the base or on the coat at coat weight 0 and 1: 1.000 of the untilted sphere;
+# Cycles' sheen on the bumped normal: 1.86 at the centre). Cycles mixes the sheen normal from the base and coat
+# normals by the coat weight; Moldavite's Cycles (hdcycles-viewport.patch, kernel/svm/closure.h) reads a negative
+# sheen_roughness as fuzz on the smooth shading normal, with roughness -value.
 # ---------------------------------------------------------------------------
 
 # Standard Surface sheen_roughness -> Cycles sheen_roughness, cubic (highest power first), and the gain on
@@ -368,13 +374,16 @@ SHEEN_GAIN = 0.92
 # Mean Cycles sheen albedo E (sheen_weight 1, white) over the lit sphere against sheen_roughness, cubic
 # (highest power first, fitted on 29 roughness values 0.3-1, within 0.001; the lobe is nil below 0.3).
 SHEEN_ALBEDO_POLY = (-0.8009, 1.96, -0.8553, 0.1102)
+# The smallest fuzz roughness Moldavite writes, so that a fuzz roughness of 0 still reaches Cycles negative.
+FUZZ_UNBUMPED_FLOOR = 1e-6
 
 # Share of Cycles' angle dependent coat colour exponent (1 / cos(theta_t) - 1) that Arnold keeps: none for
 # Standard Surface (exponent 1 at every angle), half for OpenPBR.
 COAT_TINT_ANGLE = {"standard": 0.0, "openpbr": 0.5}
 # Underscore parameters that every subsurface lobe keeps (see _subsurface_lobes).
 _LOBE_PARAMS = ("_coat_tint_angle", "_sheen_base_gain", "_sheen_metal", "_sheen_gain_px", "_coat_roughen_px",
-                "_coat_affect_roughness", "_coat_specular_px", "_coat_darkening_d", "_coat_affect_color")
+                "_coat_affect_roughness", "_coat_specular_px", "_coat_darkening_d", "_coat_affect_color",
+                "_fuzz_unbumped")
 
 
 @lru_cache(maxsize=64)
@@ -445,6 +454,12 @@ def sheen_base_gain(weight, tint, roughness) -> float:
     return max(0.2, min(2.0, (1.0 - e) / max(0.05, 1.0 - top * e)))
 
 
+def fuzz_unbumped_roughness(roughness) -> float:
+    """The sheen_roughness socket value of OpenPBR fuzz: negative, which puts Moldavite's Cycles sheen on the smooth
+    shading normal, unbumped (see the Sheen section)."""
+    return -max(FUZZ_UNBUMPED_FLOOR, min(1.0, float(roughness)))
+
+
 def finish_sheen(out: dict, *, standard: bool, textured=frozenset()) -> None:
     """Sheen part of a mapping (needs sheen_weight, sheen_roughness, sheen_tint, metallic in out).
 
@@ -459,6 +474,8 @@ def finish_sheen(out: dict, *, standard: bool, textured=frozenset()) -> None:
     it is built per pixel (``_sheen_gain_px``, see _Network.sheen_base_gain) instead of from the constants."""
     if "sheen_weight" not in textured and float(out["sheen_weight"]) <= 0.0:
         return
+    if not standard:
+        out["_fuzz_unbumped"] = True      # authored as a negative sheen_roughness, see fuzz_unbumped_roughness
     metal = 1.0
     if standard:
         out["sheen_weight"] = SHEEN_GAIN * float(out["sheen_weight"])
@@ -4683,6 +4700,8 @@ def _author_one_principled(net: _Network, material: CyclesMaterial, *, tag: str 
     base_gain = float(params.get("_sheen_base_gain", 1.0))
     # Standard Surface sheen fades with metalness (a constant is folded into the weight here).
     sheen_metal = bool(params.get("_sheen_metal"))
+    # OpenPBR fuzz follows no normal map: a negative sheen_roughness (see the Sheen section).
+    fuzz_unbumped = bool(params.get("_fuzz_unbumped"))
     metal_const = max(0.0, min(1.0, float(params.get("metallic", 0.0)))) if "metallic" not in textures else 0.0
     rough_px = bool(params.get("_coat_roughen_px"))
     spec_px = params.get("_coat_specular_px")
@@ -4797,6 +4816,8 @@ def _author_one_principled(net: _Network, material: CyclesMaterial, *, tag: str 
             if "metallic" in textures:
                 continue          # authored below as weight * (1 - metallic texture)
             value = float(value) * (1.0 - metal_const)
+        elif name == "sheen_roughness" and fuzz_unbumped:
+            value = fuzz_unbumped_roughness(value)
         net.set(principled, name, int(value) if name == "thin_wall" else value)
     if tint_angle is not None and "coat_tint" not in textures:
         net.connect(principled, "coat_tint", *net.coat_tint(
@@ -4814,6 +4835,11 @@ def _author_one_principled(net: _Network, material: CyclesMaterial, *, tag: str 
             src, output = _pixel_specular_level(net, tag, val, (src, output), spec_px)
         if socket == "base_color":
             src, output = base_pipeline(src, output)
+        if socket == "sheen_roughness" and fuzz_unbumped:
+            # -max(floor, clamp(x, 0, 1)), see fuzz_unbumped_roughness
+            clamped = net.math(f"FuzzRoughClamp{suffix}", "add", (src, output), 0.0, clamp=True)
+            floor = net.math(f"FuzzRoughFloor{suffix}", "maximum", clamped, FUZZ_UNBUMPED_FLOOR)
+            src, output = net.math(f"FuzzUnbumped{suffix}", "multiply", floor, -1.0)
         net.connect(principled, socket, src, output)
     if const_base:
         src, output = net.node(f"BaseConstant{suffix}", "cycles:combine_color"), "color"

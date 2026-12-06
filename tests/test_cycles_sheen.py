@@ -77,6 +77,14 @@ class RoughnessAndWeightTests(unittest.TestCase):
         self.assertEqual((p["sheen_weight"], p["sheen_roughness"], p["sheen_tint"]), (0.7, 0.35, WHITE))
         self.assertNotIn("_sheen_base_gain", p)
         self.assertNotIn("_sheen_metal", p)
+        self.assertTrue(p["_fuzz_unbumped"])        # authored negative: the fuzz follows no normal map
+
+    def test_only_openpbr_fuzz_is_unbumped(self):
+        # Arnold's Standard Surface sheen follows the base normal; no sheen, no marker
+        for kind in STANDARD_KINDS:
+            with self.subTest(kind=kind):
+                self.assertNotIn("_fuzz_unbumped", map_values(kind, sheen=0.6))
+        self.assertNotIn("_fuzz_unbumped", map_values("openPBRSurface", fuzzWeight=0.0))
 
 
 class BaseGainTests(unittest.TestCase):
@@ -127,7 +135,7 @@ class BaseGainTests(unittest.TestCase):
 
 
 def evaluate(port):
-    """Numerically evaluate an authored scalar math chain (add, multiply, multiply_add, subtract)."""
+    """Numerically evaluate an authored scalar math chain (add, multiply, multiply_add, subtract, maximum)."""
     if port.source is None:
         return port.value
     node = port.source.owner
@@ -142,6 +150,8 @@ def evaluate(port):
         result = values[0] * values[1]
     elif kind == "multiply_add":
         result = values[0] * values[1] + values[2]
+    elif kind == "maximum":
+        result = max(values[0], values[1])
     else:
         raise AssertionError(kind)
     clamp = node.inputs.get("use_clamp")
@@ -224,6 +234,40 @@ class AuthoringTests(unittest.TestCase):
             prim.shaders["PolyX_sheen_roughness"].inputs["value1"].source = None
             prim.shaders["PolyX_sheen_roughness"].inputs["value1"].value = roughness
             self.assertAlmostEqual(evaluate(node.inputs["sheen_roughness"]), cm.sheen_roughness_curve(roughness))
+
+    def test_openpbr_fuzz_roughness_is_authored_negative(self):
+        # Moldavite's Cycles reads a negative sheen_roughness as unbumped fuzz, roughness -value
+        for roughness, want in ((0.35, -0.35), (1.0, -1.0), (0.0, -cm.FUZZ_UNBUMPED_FLOOR)):
+            with self.subTest(roughness=roughness):
+                _, prim = self.shaders(f"Fuzz{int(roughness * 100)}", "openPBRSurface", fuzzWeight=0.7,
+                                       fuzzRoughness=roughness)
+                self.assertAlmostEqual(prim.shaders["CyclesPrincipled"].inputs["sheen_roughness"].value, want)
+        _, prim = self.shaders("StdSheen", "aiStandardSurface", sheen=0.6, sheenRoughness=0.4)
+        self.assertGreater(prim.shaders["CyclesPrincipled"].inputs["sheen_roughness"].value, 0.0)
+
+    def test_textured_openpbr_fuzz_roughness_is_authored_negative(self):
+        g = self.graph
+        g.file("FuzzRough", colorSpace="Raw")
+        g.add("TexFuzzRough", "openPBRSurface", **quiet("openPBRSurface", fuzzWeight=0.6))
+        g.wire("FuzzRough.outAlpha", "TexFuzzRough.fuzzRoughness")
+        material = cm.read_material(g, "TexFuzzRough")
+        self.assertEqual(material.textures["sheen_roughness"].scalar_operations, ())
+        prim, _ = self._author("TexFuzzRoughSG", material)
+        node = prim.shaders["CyclesPrincipled"]
+        self.assertEqual(node.inputs["sheen_roughness"].source.owner.inputs["math_type"].value, "multiply")
+        clamp = prim.shaders["FuzzRoughClamp"].inputs["value1"]
+        for roughness in (-0.5, 0.0, 0.3, 1.0, 1.7):
+            clamp.source, clamp.value = None, roughness
+            self.assertAlmostEqual(evaluate(node.inputs["sheen_roughness"]),
+                                   cm.fuzz_unbumped_roughness(max(0.0, roughness)))
+
+    def test_subsurface_lobes_keep_the_fuzz_unbumped(self):
+        _, prim = self.shaders("FuzzSkin", "openPBRSurface", fuzzWeight=0.5, fuzzRoughness=0.4, subsurfaceWeight=0.6)
+        principled = [s for name, s in prim.shaders.items() if s.id == "cycles:principled_bsdf"]
+        self.assertGreater(len(principled), 1)
+        for node in principled:
+            if node.inputs.get("sheen_weight") is not None and node.inputs["sheen_weight"].value:
+                self.assertAlmostEqual(node.inputs["sheen_roughness"].value, -0.4)
 
     def test_openpbr_fuzz_textures_are_not_remapped(self):
         g = self.graph
