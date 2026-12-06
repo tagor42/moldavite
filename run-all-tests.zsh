@@ -5,6 +5,9 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 # Some unit tests import "tests.<module>": run from this tree, not from a folder with its own tests/.
 cd "$ROOT"
 MAYAPY="/Applications/Autodesk/maya2027/Maya.app/Contents/bin/mayapy"
+# Autodesk's analytics client queues every kick/MtoA session; a day of suites grew it to 65 GB of memory
+# (6 Dec 2026). Arnold (kick and MtoA in mayapy) honours this switch.
+export ARNOLD_ADP_DISABLE="${ARNOLD_ADP_DISABLE:-1}"
 
 echo "=== 1/2 Saf Python Birim Testleri ==="
 python3 -m unittest discover -s "$ROOT/tests" -p "test_*.py" -v
@@ -75,6 +78,12 @@ live_tests=(
   "$ROOT/tests/verify_cycles_mesh_normals.py"
   "$ROOT/tests/verify_cycles_perface_materials.py"
   "$ROOT/tests/verify_cycles_displacement.py"
+  "$ROOT/tests/verify_cycles_subsurface.py"
+  "$ROOT/tests/verify_cycles_coat.py"
+  "$ROOT/tests/verify_cycles_sheen.py"
+  "$ROOT/tests/verify_cycles_textured_layers.py"
+  "$ROOT/tests/verify_cycles_transmission.py"
+  "$ROOT/tests/verify_cycles_bump.py"
   "$ROOT/tests/verify_cycles_material_warnings.py"
   "$ROOT/tests/verify_mayausd_material_names.py"
   "$ROOT/tests/verify_procedural_bake.py"

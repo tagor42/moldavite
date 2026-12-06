@@ -69,13 +69,10 @@ LOOK_TOLERANCES = {
     "silica_dome": 0.06,
 }
 # Zero-based (row, col), from the top left.
-LOOK_EXCLUDED: dict[str, dict[tuple[int, int], str]] = {
-    "materials": {
-        (1, 1): "gold and glass spheres: Cycles traces caustics through glass, Arnold does not by default (0.84)",
-        (1, 3): "subsurface skin and coat spheres: different SSS models (1.89)",
-        (2, 3): "lower half of the skin and coat spheres (1.36)",
-    },
-}
+# Empty since 6 Dec 2026: the gold and glass spheres cell (1, 1) read 0.84 while Cycles traced caustics through the
+# glass; the glass lobe's shadow-ray and diffuse-ray pass-through (the "Transmission" section of cycles_materials.py)
+# brings it to 1.0004.
+LOOK_EXCLUDED: dict[str, dict[tuple[int, int], str]] = {}
 NO_ARNOLD = {
     "motion_dof": "Arnold needs its own shutter and camera DOF settings for this combined fixture",
     "instancing_curves": "the bare Maya curves rely on Moldavite's strand geometry and widths",

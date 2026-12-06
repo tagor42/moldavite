@@ -43,11 +43,11 @@ class Graph:
             colors = {*cm.COLORS, "baseColor", "subsurfaceRadiusScale", "emissionColor",
                       "transmissionColor", "subsurfaceColor"}
             attrs = {**dict.fromkeys(cm.OPENPBR_TEXTURED | dict.fromkeys(cm._OPENPBR_CONSTANTS), 0.5),
-                     **dict.fromkeys(colors, (0.5, 0.5, 0.5)), **attrs}
+                     **dict.fromkeys(colors, (0.5, 0.5, 0.5)), "subsurfaceWeight": 0.0, **attrs}
         elif kind in ("standardSurface", "aiStandardSurface"):
             colors = {*cm.STANDARD_COLORS, "baseColor", "transmissionColor", "subsurfaceColor", "opacity"}
             attrs = {**dict.fromkeys(cm.STANDARD_TEXTURED | dict.fromkeys(cm._STANDARD_CONSTANTS), 0.5),
-                     **dict.fromkeys(colors, (0.5, 0.5, 0.5)), **attrs}
+                     **dict.fromkeys(colors, (0.5, 0.5, 0.5)), "subsurface": 0.0, **attrs}
         elif kind in cm._LEGACY_TYPES:
             attrs = {**cm.LEGACY_DEFAULTS[kind], "incandescence": (0, 0, 0), **attrs}
         elif kind == "file":
@@ -1069,7 +1069,7 @@ class MaterialWarnings(unittest.TestCase):
 
     def test_supported_file_channels_placement_and_successful_procedurals_are_quiet(self):
         g = self.graph
-        g.add("Surface", "openPBRSurface")
+        g.add("Surface", "openPBRSurface", coatWeight=0.0)    # the coat mapping warns for a textured IOR
         g.file(fileHasAlpha=True, alphaIsLuminance=False)
         g.add("Place", "place2dTexture", repeatU=2.0, offsetV=0.25)
         for source, dest in (("outUV", "uvCoord"), ("outUvFilterSize", "uvFilterSize"), ("repeatUV", "repeatUV")):
@@ -1191,7 +1191,10 @@ class MaterialWarnings(unittest.TestCase):
         self.assertEqual(self.read().warnings, [msg + "the normal network has no usable image. Cycles uses the surface normal"])
         g.file()
         g.wire("Image.outAlpha", "Bump.bumpValue")
-        self.assertEqual(self.read().warnings, [msg + "Cycles treats object-space bump2d normals as tangent-space normals"])
+        # An object-space map is a native object-space normal map now (kick: tangent_space off, color_to_signed off).
+        mat = self.read()
+        self.assertEqual(mat.warnings, [])
+        self.assertEqual(dict(mat.normal_map.signal.node.inputs)["space"], "object")
         g.attrs["Bump.bumpInterp"] = 0
         # Heights are a native Cycles bump now, with no height-to-normal conversion.
         mat = self.read()
@@ -1704,13 +1707,13 @@ class DiffuseRoughnessTests(unittest.TestCase):
         g = self.graph
         for kind in ("aiStandardSurface", "standardSurface"):
             with self.subTest(kind=kind):
-                rough = g.add(f"{kind}Rough", kind, diffuseRoughness=0.6)
+                rough = g.add(f"{kind}Rough", kind, diffuseRoughness=0.6, transmission=0.0)
                 mat = cm.read_material(g, rough)
                 self.assertAlmostEqual(mat.params["diffuse_roughness"], -0.6)
                 prim, _ = self._author(f"{kind}RoughSG", mat)
                 self.assertAlmostEqual(prim.shaders["CyclesPrincipled"].inputs["diffuse_roughness"].value, -0.6)
 
-                zero = g.add(f"{kind}Zero", kind, diffuseRoughness=0.0)
+                zero = g.add(f"{kind}Zero", kind, diffuseRoughness=0.0, transmission=0.0)
                 mat0 = cm.read_material(g, zero)
                 self.assertEqual(mat0.params["diffuse_roughness"], 0.0)
                 self.assertEqual(math.copysign(1.0, mat0.params["diffuse_roughness"]), 1.0)
@@ -1724,7 +1727,7 @@ class DiffuseRoughnessTests(unittest.TestCase):
 
     def test_openpbr_stays_positive(self):
         g = self.graph
-        g.add("OpenPbr", "openPBRSurface", baseDiffuseRoughness=0.6)
+        g.add("OpenPbr", "openPBRSurface", baseDiffuseRoughness=0.6, transmissionWeight=0.0)
         mat = cm.read_material(g, "OpenPbr")
         self.assertAlmostEqual(mat.params["diffuse_roughness"], 0.6)
         prim, _ = self._author("OpenPbrSG", mat)
@@ -1738,7 +1741,7 @@ class DiffuseRoughnessTests(unittest.TestCase):
         g.file("RoughMap", colorSpace="Raw", fileHasAlpha=True)
         for kind in ("standardSurface", "aiStandardSurface"):
             with self.subTest(kind=kind):
-                shader = g.add(f"{kind}Tex", kind, diffuseRoughness=0.0)
+                shader = g.add(f"{kind}Tex", kind, diffuseRoughness=0.0, transmission=0.0)
                 g.wire("RoughMap.outAlpha", f"{shader}.diffuseRoughness")
                 mat = cm.read_material(g, shader)
                 self.assertEqual(mat.warnings, [])
@@ -1753,7 +1756,7 @@ class DiffuseRoughnessTests(unittest.TestCase):
                 self.assertIs(principled.inputs["diffuse_roughness"].source, negate.outputs["value"])
 
         # OpenPBR textured baseDiffuseRoughness stays positive (no multiply -1 node).
-        g.add("OpenPbrTex", "openPBRSurface", baseDiffuseRoughness=0.0)
+        g.add("OpenPbrTex", "openPBRSurface", baseDiffuseRoughness=0.0, transmissionWeight=0.0)
         g.wire("RoughMap.outAlpha", "OpenPbrTex.baseDiffuseRoughness")
         openpbr_mat = cm.read_material(g, "OpenPbrTex")
         self.assertEqual(openpbr_mat.warnings, [])

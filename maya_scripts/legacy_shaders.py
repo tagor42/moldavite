@@ -143,5 +143,7 @@ def legacy_standard_values(standard: dict) -> dict:
 def legacy_openpbr_values(standard: dict) -> dict:
     """Map the same evaluated Arnold parameters to the existing OpenPBR values."""
     values = {STANDARD_TO_OPENPBR.get(attr, attr): value for attr, value in legacy_standard_values(standard).items()}
-    values.update(thinFilmWeight=0.0, geometryOpacity=sum(standard["opacity"]) / 3.0)
+    # Legacy shaders have no coat darkening (the Standard Surface mapping likewise leaves the coat's extra
+    # base colour effect at zero), so the converted OpenPBR keeps the base colour as authored.
+    values.update(thinFilmWeight=0.0, coatDarkening=0.0, geometryOpacity=sum(standard["opacity"]) / 3.0)
     return values

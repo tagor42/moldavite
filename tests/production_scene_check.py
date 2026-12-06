@@ -1000,10 +1000,11 @@ def scene_dependency_fingerprint(cmds):
     return hashlib.sha256(json.dumps(entries, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def arnold_cache_settings(cfg, options, depths, aa, dependencies=None):
-    """Render settings dictionary hashed into the kick EXR cache key."""
+def arnold_cache_settings(cfg, options, depths, aa, dependencies=None, rendering_space=None):
+    """Render settings dictionary hashed into the kick EXR cache key (rendering_space: see arnold_rendering_space)."""
     return {
-        'cache_schema_version': 2,
+        'cache_schema_version': 3,
+        'rendering_space': rendering_space,
         'dependencies': dependencies,
         'camera_shape': options['camera_shape'],
         'frame': float(options['frame']),
@@ -2109,6 +2110,25 @@ def extract_usd_inventory(usd_path, *, usd_to_dag=None, light_prim_to_dag=None, 
     }
 
 
+REC709_RENDERING_SPACES = ('scene-linear Rec.709-sRGB', 'Linear Rec.709 (sRGB)', 'scene-linear Rec 709/sRGB')
+
+
+def arnold_rendering_space(cmds):
+    """Maya rendering space for the kick reference: the one Moldavite renders in, or None for linear Rec.709.
+
+    Moldavite renders in Maya's rendering space when its OCIO path is on (cycles_render.resolve_maya_ocio_config
+    gives a config: colour management enabled, a space other than linear Rec.709, SILICA_OCIO not 0), else in
+    linear Rec.709. Until 6 Dec 2026 the reference was always linear Rec.709, so an ACEScg scene compared
+    Cycles' ACEScg numbers with Arnold's Rec.709 ones: equal for constant colours, but sRGB textures and
+    sRGB-tagged normal maps decoded into other values (a character's skin 1.5x too blue, a teal jacket 2x too red)."""
+    import cycles_render
+
+    config, _warning = cycles_render.resolve_maya_ocio_config(cmds)
+    if not config:
+        return None
+    return cmds.colorManagementPrefs(q=True, renderingSpaceName=True)
+
+
 def export_arnold_ass(cmds, cfg, options, ass, local, folder, *, aa):
     """Export the scene to an Arnold ASS file with the exact MtoA settings used for reference renders."""
     import arnold_reference
@@ -2120,13 +2140,15 @@ def export_arnold_ass(cmds, cfg, options, ass, local, folder, *, aa):
     arnold_reference.disable_autotx(cmds)
     cmds.currentTime(options['frame'], edit=True)
     scene_space = cmds.colorManagementPrefs(q=True, renderingSpaceName=True)
-    # Older OCIO configs (Maya 2022) name linear Rec.709 differently.
-    for space in ('scene-linear Rec.709-sRGB', 'Linear Rec.709 (sRGB)', 'scene-linear Rec 709/sRGB'):
-        try:
-            cmds.colorManagementPrefs(edit=True, renderingSpaceName=space)
-            break
-        except RuntimeError:
-            continue
+    space = arnold_rendering_space(cmds)
+    if space is None:
+        # Older OCIO configs (Maya 2022) name linear Rec.709 differently.
+        for space in REC709_RENDERING_SPACES:
+            try:
+                cmds.colorManagementPrefs(edit=True, renderingSpaceName=space)
+                break
+            except RuntimeError:
+                continue
     cmds.colorManagementPrefs(edit=True, outputTarget='renderer', outputTransformEnabled=False)
     if cmds.colorManagementPrefs(q=True, renderingSpaceName=True) != space:
         raise RuntimeError(f'Arnold reference requires a Maya rendering space of {space}')
@@ -2167,7 +2189,7 @@ def export_arnold_ass(cmds, cfg, options, ass, local, folder, *, aa):
         'scene_rendering_space': scene_space, 'arnold_rendering_space': space,
         'arnold_driver_color_management': cmds.getAttr('defaultArnoldDriver.colorManagement', asString=True),
         'arnold_imagers': False, 'arnold_output_transform': False, 'arnold_autotx': False,
-        'comparison': 'Raw scene-linear RGB beauty EXRs in Rec.709 primaries',
+        'comparison': f'Raw scene-linear RGB beauty EXRs in the {space} rendering space',
         'cycles_display_only': {key: cfg[key] for key in ('exposure', 'tonemap', 'gamma', 'ocio_config',
                                                           'ocio_display', 'ocio_view', 'postfx')},
         'texture_color': 'MtoA retains Maya file-node input spaces. Cycles uses its USD texture translation.',
@@ -2177,6 +2199,7 @@ def export_arnold_ass(cmds, cfg, options, ass, local, folder, *, aa):
     cmds.arnoldExportAss(f=str(ass), cam=options['camera_shape'], mask=arnold_reference.EXPORT_MASK, asciiAss=True,
                          lightLinks=True, shadowLinks=False)
     isolate_arnold_outputs(ass)
+    arnold_reference.check_ass_color_manager(Path(ass).read_text(), space)
     return depths, dome_remap
 
 
@@ -2199,7 +2222,8 @@ def structure_stage(cmds, silica, cycles, args, folder, plan, local, source):
               'GISpecularDepth': bounces['max_glossy_bounce'],
               'GITransmissionDepth': bounces['max_transmission_bounce']}
     cache_settings = arnold_cache_settings(cfg, options, depths, aa,
-                                           dependencies=scene_dependency_fingerprint(cmds))
+                                           dependencies=scene_dependency_fingerprint(cmds),
+                                           rendering_space=arnold_rendering_space(cmds))
     usd_path = folder / 'structure.usd'
     ass_path = folder / 'structure.ass'
     record(folder, render={**options, 'structure_spp': 4}, mtoa_version=mtoa_version,
@@ -2338,7 +2362,8 @@ def arnold_stage(cmds, silica, args, folder, plan, local, source=None):
                   'GISpecularDepth': bounces['max_glossy_bounce'],
                   'GITransmissionDepth': bounces['max_transmission_bounce']}
         cache_settings = arnold_cache_settings(cfg, options, depths, aa,
-                                               dependencies=scene_dependency_fingerprint(cmds))
+                                               dependencies=scene_dependency_fingerprint(cmds),
+                                               rendering_space=arnold_rendering_space(cmds))
         cache_key = kick_cache_key(scene_content_hash(source), mtoa_version, cache_settings)
         cached_exr = Path(cache_dir) / f'{cache_key}.exr'
         if cached_exr.is_file() and cached_exr.stat().st_size > 0:
@@ -2358,7 +2383,7 @@ def arnold_stage(cmds, silica, args, folder, plan, local, source=None):
             bifrost_plugins = sorted(path for path in Path('/Applications/Autodesk/bifrost/maya2027').glob(
                 '*/bifrost/arnold-*') if path.is_dir())
             arnold_reference.render_ass(
-                kick, ass, exr, options['width'], options['height'], aa,
+                kick, ass, exr, options['width'], options['height'], aa, clear_ocio=True,
                 plugin_path=bifrost_plugins[-1] if bifrost_plugins else None)
         finally:
             record(folder, render_seconds=round(time.monotonic() - render_start, 4))
@@ -2781,6 +2806,7 @@ def run_stage(stage, run, config, findings, **extra):
                MAYA_SKIP_USERSETUP_PY='1', MAYA_DISABLE_CIP='1', MAYA_DISABLE_CER='1',
                TMPDIR=str(folder / 'tmp'), TMP=str(folder / 'tmp'), TEMP=str(folder / 'tmp'),
                XDG_CACHE_HOME=str(folder / 'cache'), PYTHONDONTWRITEBYTECODE='1',
+               ARNOLD_ADP_DISABLE=os.environ.get('ARNOLD_ADP_DISABLE', '1'),
                PYTHONUNBUFFERED='1', PYTHONFAULTHANDLER='1')
     log = folder / 'stage.log'
     timeout = config['options']['stage_timeout']

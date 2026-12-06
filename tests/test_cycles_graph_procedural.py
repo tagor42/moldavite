@@ -380,34 +380,79 @@ class NormalTests(unittest.TestCase):
         inputs = dict(self.read().normal_map.signal.node.inputs)
         self.assertEqual(inputs["space"], "object")
         self.assertColor(evaluate(inputs["color"], (.5, .5), lambda path: (.2, -.6, .4, 1.)), (.6, .8, .7))
+        # order YXZ (2): output x reads the file's G, y its R; invertX and invertZ on top. Unsigned, object space.
         g.attrs["Map.order"] = 2
-        g.attrs.update({"Map.invertX": True, "Map.invertZ": True})
+        g.attrs.update({"Map.invertX": True, "Map.invertZ": True, "Map.invertY": False})
         material = self.read()
-        self.assertEqual(material.normal_map.signal.kind, "color")
-        self.assertEqual(len(material.warnings), 1)
-        for attr in ("colorToSigned", "tangentSpace", "order", "invertX", "invertY", "invertZ"):
-            self.assertIn(f"Map.{attr}", material.warnings[0])
+        self.assertEqual(material.warnings, [])
+        inputs = dict(material.normal_map.signal.node.inputs)
+        self.assertEqual(inputs["space"], "object")
+        self.assertColor(evaluate(inputs["color"], (.5, .5), lambda path: (.2, .7, .9, 1.)), (.15, .6, .05))
+
+    def test_ai_normal_map_order_swaps_channels_like_kick(self):
+        # kick: output axis i reads the file channel named order[i] ("YXZ": x <- G, y <- R). Probed for all six.
+        g = self.graph
+        g.add("Map", "aiNormalMap", invertY=True)  # the flip forces the native normal_map path
+        g.file("Normal")
+        g.wire("Normal.outColor", "Map.input")
+        g.wire("Map.outValue", "Surface.normalCamera")
+        rgb = (.2, .7, .9)
+        for order, letters in enumerate(procedural._ORDERS):
+            with self.subTest(order=letters):
+                g.attrs.update({"Map.order": order, "Map.invertY": False, "Map.colorToSigned": True,
+                                "Map.tangentSpace": True})
+                g.attrs["Map.invertX"] = True  # forces a native normal_map for XYZ as well
+                inputs = dict(self.read().normal_map.signal.node.inputs)
+                got = evaluate(inputs["color"], (.5, .5), lambda path: (*rgb, 1.))
+                want = [rgb["XYZ".index(letters[axis])] for axis in range(3)]
+                want[0] = 1. - want[0]
+                self.assertColor(got, want)
 
     def test_bump_chain_names_the_ai_normal_map_setting_that_declined(self):
+        # A driven strength Cycles cannot follow makes the chain decline; the note names the attribute.
         g = self.graph
-        g.add("Map", "aiNormalMap", order=2)
+        g.add("Map", "aiNormalMap")
+        g.add("Driver", "unknown")
+        g.wire("Driver.out", "Map.strength")
         g.file("Normal")
         g.wire("Normal.outColor", "Map.input")
         g.wire("Map.outValue", "Bump.normalCamera")
         material = self.read()
         self.assertEqual(material.normal_map.signal.node.id, "cycles:bump")
         self.assertNotIn("normal", dict(material.normal_map.signal.node.inputs))
-        self.assertTrue(any("Bump.normalCamera <- Map.outValue" in warning and "Map.order" in warning
+        self.assertTrue(any("Bump.normalCamera <- Map.outValue" in warning and "Map.strength" in warning
                             for warning in material.warnings), material.warnings)
 
-    def test_plain_bump_fallback_names_omitted_flips(self):
+    def test_tangent_bump_flips_and_swap_are_a_native_normal_map(self):
+        # aiFlipR, aiFlipG and aiSwapTangents are normal_map's invert_x, invert_y and order YXZ in MtoA/kick.
         self.graph.attrs.update({"Bump.bumpInterp": 1, "Bump.bumpDepth": 1.,
                                  "Bump.aiFlipR": True, "Bump.aiFlipG": True, "Bump.aiSwapTangents": True})
         material = self.read()
-        self.assertEqual(material.normal_map.signal.kind, "color")
-        self.assertEqual(len(material.warnings), 1)
-        for attr in ("aiFlipR", "aiFlipG", "aiSwapTangents"):
-            self.assertIn(f"Bump.{attr}", material.warnings[0])
+        self.assertEqual(material.warnings, [])
+        signal = material.normal_map.signal
+        inputs = dict(signal.node.inputs)
+        self.assertEqual((signal.node.id, inputs["space"], inputs["strength"]), ("cycles:normal_map", "tangent", 1.))
+        # x <- G inverted, y <- R inverted, z <- B
+        self.assertColor(evaluate(inputs["color"], (.5, .5), lambda path: (.2, .7, .9, 1.)), (.3, .8, .9))
+
+    def test_object_space_bump_reads_the_colour_as_the_signed_normal(self):
+        # MtoA exports bumpInterp 2 as normal_map(tangent_space off, color_to_signed off): n = colour, not 2c - 1.
+        self.graph.attrs.update({"Bump.bumpInterp": 2, "Bump.bumpDepth": 1.})
+        inputs = dict(self.read().normal_map.signal.node.inputs)
+        self.assertEqual(inputs["space"], "object")
+        self.assertColor(evaluate(inputs["color"], (.5, .5), lambda path: (.2, .7, .9, 1.)), (.6, .85, .95))
+
+    def test_normal_strength_above_one_follows_arnolds_blend(self):
+        # kick: n' = (s*nx, s*ny, 1 + s*(nz - 1)) also past 1. The encode affine feeds Cycles' (strength 1) decode.
+        for strength in (1.5, 2., 4.):
+            with self.subTest(strength=strength):
+                n = (.6, -.3, math.sqrt(1. - .36 - .09))
+                scale, offset = procedural.strength_affine(strength)
+                encoded = tuple(c * s + o for c, s, o in zip(tuple((v + 1.) / 2. for v in n), scale, offset))
+                decoded = tuple(2. * v - 1. for v in encoded)
+                want = (strength * n[0], strength * n[1], strength * n[2] + 1. - strength)
+                for got, expected in zip(decoded, want):
+                    self.assertAlmostEqual(got, expected)
 
     def test_tangent_depth_is_ignored_when_the_image_uses_the_legacy_resolver(self):
         g = self.graph

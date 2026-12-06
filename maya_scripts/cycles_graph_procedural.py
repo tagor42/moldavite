@@ -15,10 +15,14 @@ Maya 2027: mayaRampInternal, mayaChecker, mayaGrid), with these exceptions:
 - The pattern filters (checker/grid edge smoothing) are not reproduced; patch centres are exact.
 
 Heights (bump2d bumpInterp 0, aiBump2d) become a Cycles bump node with distance = bumpDepth
-(bump_height) and strength 1. Arnold's bump2d displaces the shading point by height * bump_height
-along the normal and takes the normal of that surface; Cycles' bump node does the same with
-distance in world units (use_object_space off), see svm_node_set_bump. Unscaled objects make
-object and world units equal.
+(bump_height), strength 1 and use_object_space on. Arnold's bump2d displaces the shading point by
+height * bump_height along the normal and takes the normal of that surface; Cycles' bump node does the
+same (kernel/svm/displace.h, svm_node_set_bump). Arnold measures the height in object units: the bump
+of a ramp tilts the normal by the same angle at object scale 0.1, 1 and 10 (kick, 6 Dec 2026), so the
+node works in object space (use_object_space), where Cycles' default world units would scale it with
+the object. Lambert shading of the perturbed normal matches to 0.3 % for a constant slope; Arnold
+limits the light-facing tilt (ratio to the flat shading <= 2 - cos(theta), theta the light's angle
+from the normal), which Cycles does not.
 """
 
 from __future__ import annotations
@@ -51,6 +55,22 @@ TANGENT_DEPTH_WARNING = "follows MtoA's export: bumpDepth is ignored for tangent
 # Maya 3D textures and Arnold's 3D noises: a UV-space bake only approximates them.
 TEXTURES_3D = {"brownian", "cloud", "crater", "granite", "leather", "marble", "rock", "snow", "solidFractal",
                "stucco", "volumeNoise", "wood", "mandelbrot3D", "aiNoise", "aiCellNoise"}
+
+
+def strength_affine(strength, scale=(1., 1., 1.), offset=(0., 0., 0.)):
+    """The affine map ``colour * scale + offset`` of an encoded normal map that applies a normal strength above 1.
+
+    Arnold's normal_map strength s blends the unperturbed normal (0, 0, 1) and the map's n linearly, also past 1:
+    n' = normalize(s n + (1 - s) (0, 0, 1)); kick measured it exactly (6 Dec 2026: a 26.6 degree slope at strength
+    2 and 4 tilted 48.6 and 72.1 degrees, as the blend does, where scaling only x and y would give 45 and 63).
+    Cycles blends linearly only up to 1 (below that Moldavite passes the strength on), above it scales x and y and
+    keeps z (svm_node_normal_map), a weaker tilt. The map is applied to the colour first, in encoded form
+    (c = (n + 1) / 2): x, y: s c + (1 - s) / 2, z: s c + (1 - s). ``scale`` and ``offset`` are an affine map
+    the colour already goes through (the invert and colour-to-signed settings); the result contains it."""
+    s = float(strength)
+    out_scale = [s * v for v in scale]
+    out_offset = [s * v + extra for v, extra in zip(offset, ((1. - s) / 2., (1. - s) / 2., 1. - s))]
+    return out_scale, out_offset
 
 
 def bake_message(cmds, plug, pixels, *, node_type=None):
@@ -86,10 +106,11 @@ def _color(name, value):
     return Output(node(name, "combine_color", r=r, g=g, b=b), "color", "color")
 
 
-def _read(translator, name, defaults, *, linkable=(), is_data=False, declined=None):
+def _read(translator, name, defaults, *, linkable=(), is_data=False, declined=None, held=(), held_notes=None):
     """Settings at the current time plus translated connections to the linkable attributes.
 
-    None declines: another DG connection drives a setting and is not animation."""
+    None declines: another DG connection drives a setting and is not animation. A ``held`` attribute whose driver
+    Cycles cannot translate keeps its evaluated value instead (one note per driver in ``held_notes``)."""
     animated, linked = False, {}
     for dst, src in translator.incoming(name).items():
         attr = dst.split(".", 1)[1]
@@ -101,6 +122,9 @@ def _read(translator, name, defaults, *, linkable=(), is_data=False, declined=No
                 linked[attr] = signal
                 animated |= signal.animated
                 continue
+        if attr in held and held_notes is not None and not translator.animation_driver(src):
+            held_notes.append((dst, src, "Cycles uses the evaluated Maya value as a constant"))
+            continue
         if not translator.animation_driver(src):
             if declined is not None:
                 declined.append(dst)
@@ -362,10 +386,15 @@ def _baked_height(translator, name, attr, source):
 
 
 def _height_bump(translator, name, *, height_attr, depth_attr, normal_attr, prefix):
-    settings = _read(translator, name, {depth_attr: 1.})
+    # A connected depth (a texture, a utility) is a Bump distance input like any other; a driver Cycles cannot
+    # translate keeps the evaluated depth. Declining would send the file to the Sobel normal-map fallback, which
+    # ignores the depth (an 11x weaker bump than Arnold's in the 6 Dec 2026 measurement).
+    depth_notes = []
+    settings = _read(translator, name, {depth_attr: 1.}, linkable=(depth_attr,), held=(depth_attr,),
+                     held_notes=depth_notes)
     if settings is None:
         return None
-    values, animated, _ = settings
+    values, animated, linked = settings
     incoming = translator.incoming(name)
     source = incoming.get(f"{name}.{height_attr}")
     if not source:
@@ -375,8 +404,14 @@ def _height_bump(translator, name, *, height_attr, depth_attr, normal_attr, pref
         height = _baked_height(translator, name, height_attr, source)
     if height is None or height.kind == "vector":
         return None
-    inputs = {"height": height, "distance": float(values[depth_attr]), "strength": 1.}
-    notes = []
+    # Arnold's bump displaces along the normal in object space: the depth scales with the object (a constant-slope
+    # ramp read the same effective slope, 0.103, at object scale 1, 0.1 and 10; Cycles' world-space bump read 0.100,
+    # 0.577 and 0.010. tests/verify_cycles_bump.py).
+    depth = linked.get(depth_attr)
+    inputs = {"height": height, "distance": depth if depth is not None else float(values[depth_attr]),
+              "strength": 1., "use_object_space": True}
+    animated |= bool(depth is not None and depth.animated)
+    notes = list(depth_notes)
     for dst, src in incoming.items():
         attr = dst.split(".", 1)[1]
         if attr != normal_attr and translator.parent(name, attr) != normal_attr:
@@ -392,14 +427,45 @@ def _height_bump(translator, name, *, height_attr, depth_attr, normal_attr, pref
     return Output(node(prefix, "bump", **inputs), "normal", "vector", animated or height.animated, notes=tuple(notes))
 
 
+_ORDERS = ("XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX")
+
+
+def _normal_colour(color, *, invert, signed, order, strength):
+    """The encoded colour ``(n + 1) / 2`` and the node strength Cycles' normal_map needs for an Arnold normal_map's
+    settings: the channel order, the per-axis inversion, the colour-to-signed switch and the strength."""
+    if order != "XYZ":
+        split = node("AiNormalMapSplit", "separate_color", color=color)
+        # Output axis i reads the file channel named order[i] (the cyclic orders YZX and ZXY tell the two readings
+        # apart; kick, 6 Dec 2026).
+        axis = {letter: Output(split, "rgb"["XYZ".index(order["XYZ".index(letter)])], "float") for letter in "XYZ"}
+        color = Output(node("AiNormalMapOrder", "combine_color", r=axis["X"], g=axis["Y"], b=axis["Z"]),
+                       "color", "color")
+    scale, offset = [], []
+    for flip in invert:
+        # Cycles expects an encoded colour: invert in signed space, then encode (n + 1) / 2.
+        if signed:
+            scale.append(-1. if flip else 1.)
+            offset.append(1. if flip else 0.)
+        else:
+            scale.append(-.5 if flip else .5)
+            offset.append(.5)
+    if strength > 1.:
+        scale, offset = strength_affine(strength, scale, offset)
+        strength = 1.
+    if (scale, offset) != ([1.] * 3, [0.] * 3):
+        color = Output(node("AiNormalMapEncode", "vector_math", math_type="multiply_add", vector1=color,
+                            vector2=tuple(scale), vector3=tuple(offset)), "vector", "color")
+    return color, strength
+
+
 def _tangent_bump(translator, name):
-    """bump2d in a bump chain. MtoA reads file RGB at full tangent-normal strength."""
+    """bump2d in a bump chain, or with flip settings. MtoA reads file RGB at full tangent-normal strength.
+
+    aiFlipR and aiFlipG are the normal_map's invert_x and invert_y, aiSwapTangents its order YXZ (kick, 6 Dec 2026)."""
     settings = _read(translator, name, {"bumpInterp": 1, **BUMP_NORMAL_OPTIONS})
     if settings is None:
         return None
     values, animated, _ = settings
-    if any(values[attr] for attr in BUMP_NORMAL_OPTIONS):
-        return None
     incoming = translator.incoming(name)
     if any(dst.split(".", 1)[1].startswith("normalCamera") for dst in incoming):
         return None  # Cycles' normal map has no base-normal input
@@ -411,9 +477,16 @@ def _tangent_bump(translator, name):
     color = translator.translate_input(f"{name}.bumpValue", source, is_data=True, actual_source=actual)
     if color is None or color.kind != "color":
         return None
+    # bumpInterp 2 (object space) is exported as normal_map(tangent_space off, color_to_signed off): the colour is
+    # the object-space normal itself, not (n + 1) / 2 (kick, 6 Dec 2026: the same render for any UV rotation, a
+    # constant slope map shaded as the unsigned vector).
+    object_space = int(values["bumpInterp"]) == 2
+    color = _normal_colour(color, invert=(bool(values["aiFlipR"]), bool(values["aiFlipG"]), False),
+                           signed=not object_space, order="YXZ" if values["aiSwapTangents"] else "XYZ",
+                           strength=1.)[0]
     notes = ((name, None, TANGENT_DEPTH_WARNING),) if translator.value(name, "bumpDepth", 1.) != 1. else ()
-    return Output(node("BumpNormalMap", "normal_map", space="tangent", strength=1., color=color),
-                  "normal", "vector", animated or color.animated, notes=notes)
+    return Output(node("BumpNormalMap", "normal_map", space="object" if object_space else "tangent", strength=1.,
+                       color=color), "normal", "vector", animated or color.animated, notes=notes)
 
 
 def _ai_normal_map(translator, name, *, force, declined=None):
@@ -425,7 +498,8 @@ def _ai_normal_map(translator, name, *, force, declined=None):
     incoming = translator.incoming(name)
     if not force and options == AI_NORMAL_OPTIONS:
         return None  # the legacy normal-map path (measured against kick) handles plain normal maps
-    if int(values["order"]) != 0:
+    order = _ORDERS[int(values["order"])] if 0 <= int(values["order"]) < len(_ORDERS) else None
+    if order is None:
         if declined is not None:
             declined.append(f"{name}.order")
         return None
@@ -438,22 +512,15 @@ def _ai_normal_map(translator, name, *, force, declined=None):
     color = translator.translate_input(f"{name}.input", source, is_data=True) if source else None
     if color is None or color.kind != "color":
         return None
-    signed = bool(values["colorToSigned"])
-    scale, offset = [], []
-    for axis in "XYZ":
-        flip = bool(values[f"invert{axis}"])
-        # Cycles expects an encoded colour: invert in signed space, then encode (n + 1) / 2.
-        if signed:
-            scale.append(-1. if flip else 1.)
-            offset.append(1. if flip else 0.)
-        else:
-            scale.append(-.5 if flip else .5)
-            offset.append(.5)
-    if (scale, offset) != ([1.] * 3, [0.] * 3):
-        color = Output(node("AiNormalMapEncode", "vector_math", math_type="multiply_add", vector1=color,
-                            vector2=tuple(scale), vector3=tuple(offset)), "vector", "color")
+    invert = [bool(values[f"invert{axis}"]) for axis in "XYZ"]
     space = "tangent" if values["tangentSpace"] else "object"
-    strength = min(2., abs(float(values["strength"])))
+    if invert[2] and space == "tangent":
+        # A tangent normal turned below the surface: Arnold shades it as the normal facing the viewer, which is
+        # the map with x and y inverted (kick: the inverted-z render correlated -0.79 with the plain map's).
+        # Cycles would shade it black.
+        invert = [not invert[0], not invert[1], False]
+    color, strength = _normal_colour(color, invert=tuple(invert), signed=bool(values["colorToSigned"]),
+                                     order=order, strength=abs(float(values["strength"])))
     signal = Output(node("AiNormalMap", "normal_map", space=space, strength=strength, color=color),
                     "normal", "vector")
     return replace(signal, animated=True) if animated or color.animated else signal
@@ -467,7 +534,7 @@ def normal_signal(translator, source, *, declined=None):
         mode = int(translator.value(name, "bumpInterp", 0))
         if mode == 0:
             return translator.translate(source, is_data=True)
-        if mode == 1:
+        if mode in (1, 2):
             return _memo(translator, ("tangentBump", name), lambda: _tangent_bump(translator, name))
         return None
     if kind == "aiBump2d" and attr == "outValue":
@@ -488,8 +555,14 @@ def normal_signal(translator, source, *, declined=None):
 
 @register("bump2d")
 def bump2d(translator, name, attr, is_data):
-    # Tangent and object normals (bumpInterp 1, 2) keep the legacy path; tangent maps match kick there.
-    if attr != "outNormal" or int(translator.value(name, "bumpInterp", 0)) != 0:
+    # A plain tangent map (bumpInterp 1) keeps the legacy path (it matches kick). A tangent map with flip settings
+    # and an object-space map (bumpInterp 2) need colour processing the legacy path lacks: they are authored here.
+    if attr != "outNormal":
+        return None
+    mode = int(translator.value(name, "bumpInterp", 0))
+    if mode == 2 or (mode == 1 and any(translator.value(name, option, False) for option in BUMP_NORMAL_OPTIONS)):
+        return _memo(translator, ("tangentBump", name), lambda: _tangent_bump(translator, name))
+    if mode != 0:
         return None
     return _memo(translator, ("bump2d", name), lambda: _height_bump(
         translator, name, height_attr="bumpValue", depth_attr="bumpDepth", normal_attr="normalCamera",

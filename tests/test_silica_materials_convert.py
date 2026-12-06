@@ -20,6 +20,13 @@ from test_cycles_material_warnings import Graph, cm, fake_resolver
 import silica_materials_convert as convert
 from legacy_shaders import TextureLink, legacy_to_standard
 
+# Parameters where the OpenPBR coat differs from the Standard Surface one the legacy shaders keep.
+OPENPBR_COAT = ("_coat_tint_angle", "specular_ior_level", "_coat_specular_px")
+
+
+def without(params, keys):
+    return {key: value for key, value in params.items() if key not in keys}
+
 
 class MayaGraph(Graph):
     def __init__(self):
@@ -36,6 +43,8 @@ class MayaGraph(Graph):
         if kind == "file":
             attrs = {"outColor": (0.2, 0.4, 0.6), "outColorR": 0.2, "outAlpha": 0.5,
                      "fileHasAlpha": False, "ignoreColorSpaceFileRules": False, **attrs}
+        elif kind in convert.STANDARD_TYPES:
+            attrs = {"subsurfaceType": 1, **attrs}  # Maya's default: randomwalk
         super().add(name, kind, **attrs)
         compounds = {}
         if kind == "reverse":
@@ -414,7 +423,7 @@ class Conversion(unittest.TestCase):
                     else:
                         self.assertEqual(values[key], value, key)
                 legacy = cm.read_material(g, name)
-                expected_params = cm.openpbr_to_principled((values | expected).__getitem__)
+                expected_params = cm.openpbr_to_principled((values | expected).__getitem__, standard_coat=True)
                 for key, value in expected_params.items():
                     if isinstance(value, float):
                         self.assertAlmostEqual(legacy.params[key], value, places=6, msg=key)
@@ -423,7 +432,11 @@ class Conversion(unittest.TestCase):
                 g.selection = [name]
                 entry, = convert.convert_to_openpbr(cmds=g, print_lines=False)["materials"]
                 converted = cm.read_material(g, entry["new_shader"])
-                self.assertEqual(legacy.params, converted.params)
+                # Arnold renders the legacy shader as a Standard Surface and the converted one as OpenPBR, whose
+                # coat tints by angle and takes the base specular IOR relative to the coat IOR.
+                self.assertEqual(without(legacy.params, OPENPBR_COAT), without(converted.params, OPENPBR_COAT))
+                self.assertEqual(legacy.params["_coat_tint_angle"], cm.COAT_TINT_ANGLE["standard"])
+                self.assertEqual(converted.params["_coat_tint_angle"], cm.COAT_TINT_ANGLE["openpbr"])
 
                 g.wire(f"{name}.outColor", f"{name}SG.surfaceShader")
                 report = convert.convert_legacy_materials(cmds=g, print_lines=False)
@@ -439,8 +452,12 @@ class Conversion(unittest.TestCase):
                 for attr, value in {"base": expected["baseWeight"], "specular": specular,
                                     "coat": expected["coatWeight"], "emission": expected["emissionLuminance"]}.items():
                     self.assertEqual(g.getAttr(f"{shader}.{attr}"), value)
-                self.assertEqual(cm.standard_to_principled(cm._plain_get(g, shader)), legacy.params)
-                self.assertEqual(cm.read_material(g, shader).params, legacy.params)
+                # Subsurface is off here: Arnold standard_surface and OpenPBR read the radius differently
+                # (cm.SSS_TYPES vs cm.OPENPBR_SSS), which only matters once the weight is above 0.
+                no_radius = lambda params: without(params, ("subsurface_scale",))
+                self.assertEqual(no_radius(cm.standard_to_principled(cm._plain_get(g, shader))),
+                                 no_radius(legacy.params))
+                self.assertEqual(no_radius(cm.read_material(g, shader).params), no_radius(legacy.params))
 
     def test_mtoa_sweep(self):
         sweep = json.loads(Path(__file__).with_name("mtoa_legacy_sweep.json").read_text())
@@ -517,8 +534,13 @@ class Conversion(unittest.TestCase):
                         self.assertEqual(alpha.signal.node.id, "cycles:vector_math")
                     self.assertEqual({socket: replace(texture, signal=None)
                                       for socket, texture in textures.items()}, wanted)
-                self.assertEqual({key: value for key, value in converted.params.items() if key not in expected},
-                                 {key: value for key, value in legacy.params.items() if key not in expected})
+                # The radius factor differs per model, weight is 0. The legacy shader keeps the Standard Surface
+                # coat (Arnold renders it through standard_surface); the OpenPBR conversion has OpenPBR's.
+                ignored = set(expected) | {"subsurface_scale"}
+                if target == "openPBRSurface":
+                    ignored |= set(OPENPBR_COAT)
+                self.assertEqual({key: value for key, value in converted.params.items() if key not in ignored},
+                                 {key: value for key, value in legacy.params.items() if key not in ignored})
                 self.assertEqual(legacy.base_chain, [("multiply", (.8,) * 3)])
                 self.assertEqual(converted.base_chain, legacy.base_chain)
                 self.assertEqual(replace(legacy.normal_map, signal=None), cm.TextureInput("/maps/Normal.exr", cm.DATA))

@@ -30,8 +30,9 @@ class ArnoldReferenceTest(unittest.TestCase):
         cmd = ["kick", "-i", "scene.ass"]
         log_path = self.root / "kick.log"
 
-        def fake_run(args, *, stdout, stderr, cwd):
+        def fake_run(args, *, stdout, stderr, cwd, env):
             self.assertEqual(args, cmd)
+            self.assertEqual(env["ARNOLD_ADP_DISABLE"], "1")
             self.assertEqual(Path(stdout.name), log_path)
             self.assertEqual(stderr, subprocess.STDOUT)
             self.assertEqual(cwd, self.root)
@@ -108,6 +109,17 @@ class ArnoldReferenceTest(unittest.TestCase):
         run.assert_called_once_with(["kick", "-dw", "-dp", "-i", str(ass), "-o", str(exr),
                                      "-r", "320", "180", "-as", "9", "-v", "2"],
                                     exr.with_suffix(".kick.log"), self.root, env=None)
+
+    def test_kick_runs_without_autodesk_analytics_unless_the_caller_says_otherwise(self):
+        log = self.root / "kick.log"
+        with patch.object(ref.subprocess, "run", return_value=Mock(returncode=0)) as run, \
+                patch.dict(os.environ, {"KEEP_ME": "1"}, clear=False):
+            os.environ.pop("ARNOLD_ADP_DISABLE", None)
+            ref._kick(["kick"], log, self.root)
+            self.assertEqual(run.call_args.kwargs["env"]["ARNOLD_ADP_DISABLE"], "1")
+            self.assertEqual(run.call_args.kwargs["env"]["KEEP_ME"], "1")
+            ref._kick(["kick"], log, self.root, env={"ARNOLD_ADP_DISABLE": "0"})
+            self.assertEqual(run.call_args.kwargs["env"], {"ARNOLD_ADP_DISABLE": "0"})
 
     def test_render_ass_places_plugin_path_before_input_and_clears_dyld(self):
         ass, exr = self.root / "scene.ass", self.root / "reference.exr"

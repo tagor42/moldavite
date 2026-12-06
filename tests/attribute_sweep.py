@@ -1029,7 +1029,13 @@ def _add_rig_lighting(cmds, lighting_name: str, lightings_cfg: dict, rig_cfg: di
     spec = lightings_cfg[lighting_name]
     if spec["kind"] == "directional":
         xform, shape = _create_light_shape(cmds, "directionalLight", f"SweepLight_{lighting_name}")
-        rot = distant_light_rotation(spec["angle_from_view_deg"], rig_cfg["camera_tilt_deg"])
+        if "elevation_deg" in spec:
+            # Explicit elevation above the ground: azimuth from the view axis (180 = behind the subject, a back light).
+            alpha, elev = math.radians(float(spec["angle_from_view_deg"])), math.radians(float(spec["elevation_deg"]))
+            lx, ly, lz = math.cos(elev) * math.sin(alpha), math.sin(elev), math.cos(elev) * math.cos(alpha)
+            rot = (-math.degrees(math.asin(ly)), math.degrees(math.atan2(lx, lz)), 0.0)
+        else:
+            rot = distant_light_rotation(spec["angle_from_view_deg"], rig_cfg["camera_tilt_deg"])
         cmds.setAttr(f"{xform}.rotate", *rot, type="double3")
         _set_attr(cmds, shape, "intensity", float(spec["intensity"]))
         _set_attr(cmds, shape, "color", tuple(spec["color"]))
@@ -1105,6 +1111,34 @@ def _build_light_under_test(cmds, case: SweepCase, rig_cfg: dict, *, dome_hdr: P
     return missing
 
 
+def _diffuse_shader(cmds, name: str, colour, *, roughness: float = 0.5, specular: float = 0.3) -> str:
+    """A matte aiStandardSurface in its own shading group; returns the shading group."""
+    mat = cmds.shadingNode("aiStandardSurface", asShader=True, name=f"{name}Mat")
+    sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=f"{name}SG")
+    cmds.connectAttr(f"{mat}.outColor", f"{sg}.surfaceShader", force=True)
+    _set_attr(cmds, mat, "base", 1.0)
+    _set_attr(cmds, mat, "baseColor", tuple(colour))
+    _set_attr(cmds, mat, "specular", specular)
+    _set_attr(cmds, mat, "specularRoughness", roughness)
+    return sg
+
+
+def _add_eye_interior(cmds, radius: float) -> None:
+    """Eye rig (character regime): the case material is the cornea, a shell of radius ``radius``; inside it
+    a white sclera sphere (0.85 r), a brown iris disc and a black pupil disc face the camera. The sphere is
+    a closed transmissive shell like a glass ball: light refracts into the aqueous gap and onto the iris."""
+    sclera = cmds.polySphere(name="EyeSclera", radius=0.85 * radius, subdivisionsAxis=64,
+                             subdivisionsHeight=48, constructionHistory=False)[0]
+    cmds.sets(sclera, edit=True, forceElement=_diffuse_shader(cmds, "EyeSclera", (0.8, 0.78, 0.72), roughness=0.4))
+    for name, disc_radius, z, colour in (("EyeIris", 0.42, 0.855, (0.30, 0.17, 0.08)),
+                                         ("EyePupil", 0.16, 0.862, (0.01, 0.01, 0.01))):
+        disc = cmds.polyCylinder(name=name, radius=disc_radius * radius, height=0.01 * radius, axis=(0, 0, 1),
+                                 subdivisionsX=48, subdivisionsY=1, subdivisionsCaps=1,
+                                 constructionHistory=False)[0]
+        cmds.move(0.0, 0.0, z * radius, disc)
+        cmds.sets(disc, edit=True, forceElement=_diffuse_shader(cmds, name, colour, roughness=0.5, specular=0.2))
+
+
 def _build_case_scene(
     cmds,
     silica,
@@ -1173,7 +1207,7 @@ def _build_case_scene(
     _set_attr(cmds, ground_mat, "specular", 0.0)
     cmds.sets(ground, edit=True, forceElement=ground_sg)
 
-    if case.rig == "sphere":
+    if case.rig in ("sphere", "eye", "eye_dark"):
         sphere = cmds.polySphere(
             name="SweepSphere",
             radius=float(rig_cfg["sphere_radius"]),
@@ -1188,6 +1222,10 @@ def _build_case_scene(
         for attr, val in case.attrs.items():
             if not _set_attr(cmds, mat, attr, val):
                 missing.append(attr)
+        if case.rig in ("eye", "eye_dark"):
+            _add_eye_interior(cmds, float(rig_cfg["sphere_radius"]))
+        if case.rig == "eye_dark":
+            cmds.setAttr(f"{ground_mat}.baseColor", 0.0, 0.0, 0.0, type="double3")   # no ground bounce
         _add_rig_lighting(cmds, case.lighting, lightings_cfg, rig_cfg, dome_hdr)
 
     elif case.rig == "curves":

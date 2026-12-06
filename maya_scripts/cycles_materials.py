@@ -28,7 +28,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 
 import cycles_graph as graph
@@ -81,20 +81,28 @@ _STANDARD_UNSUPPORTED_WARNINGS = {
         "Cycles Principled BSDF has no volumetric transmission depth; "
         "leaving transmission unattenuated by distance"
     ),
+    "transmissionExtraRoughness": (
+        "Cycles' glass has one roughness for reflection and refraction and light-samples rough refraction through "
+        "the surface, which brightens a lit sphere 4-12x (Arnold's caustic-free glass does not); "
+        "ignoring the extra roughness of the transmission"
+    ),
 }
 _OPENPBR_UNSUPPORTED_WARNINGS = {
     "geometryTangent": (
         "Cycles Principled BSDF uses the mesh UV tangent instead of a custom geometryTangent vector"
     ),
 }
-_STANDARD_UNSUPPORTED_DEFAULTS = {"transmissionDepth": 0.0}
+_STANDARD_UNSUPPORTED_DEFAULTS = {"transmissionDepth": 0.0, "transmissionExtraRoughness": 0.0}
 _OPENPBR_UNSUPPORTED_DEFAULTS = {"geometryTangent": (0.0, 0.0, 0.0)}
 STANDARD_COLORS = {"specularColor": "specular_tint", "coatColor": "coat_tint", "sheenColor": "sheen_tint",
                    "subsurfaceRadius": "subsurface_radius", "emissionColor": "emission_color"}
 
-# Principled, hair and unlit sockets that take a colour; the rest are floats.
+# Principled, hair and unlit sockets that take a colour; the rest are floats. SSS_COLOR is not a
+# Principled socket: the colour of the subsurface lobe, authored as the base colour of its own
+# Principled BSDF (see _author_principled_closure).
+SSS_COLOR = "subsurface_color"
 COLOR_SOCKETS = {"base_color", "specular_tint", "coat_tint", "sheen_tint", "subsurface_radius", "emission_color",
-                 "color", "tint", "diffuse_color"}
+                 "color", "tint", "diffuse_color", SSS_COLOR}
 
 # Cycles' built-in / OCIO role colour spaces.
 SRGB, LINEAR, DATA, OCIO_DEFAULT = graph.SRGB, graph.LINEAR, graph.DATA, graph.OCIO_DEFAULT
@@ -211,6 +219,7 @@ class CyclesMaterial:
     normal_map: TextureInput | None = None
     normal_strength: float = 1.0
     coat_normal_map: TextureInput | None = None
+    coat_normal_strength: float = 1.0
     displacement: DisplacementInput | None = None
     volume: VolumeInput | None = None
     ray_switch: RaySwitchInput | None = None
@@ -239,14 +248,389 @@ def _tint_blends(get, pairs) -> list:
     return blends
 
 
-def openpbr_to_principled(get) -> dict:
+# ---------------------------------------------------------------------------
+# Subsurface: Arnold (kick) -> Cycles Principled BSDF
+#
+# Measured against kick (tests/attribute_sweep.py rig, 6 Dec 2026), at character scale: mean free path
+# 0.2-2 mm on a 1 cm sphere, where light does not cross the object.
+#  * Arnold's randomwalk (subsurface_type 1, v2, OpenPBR's v3) and Cycles' random_walk both read the
+#    radius as the mean free path, so it copies across (factor 1). Halving it matched the mean of very
+#    translucent spheres (radius ~ object size) but lost the red bleed past the shadow terminator that
+#    Arnold and Cycles agree on at character scale.
+#  * Cycles' random walk inverts the albedo differently: at the same colour it lands 10-20 % darker than
+#    kick at low and mid albedo, so the colour goes through a curve fitted on a grey ramp (0.05-1, three
+#    lightings, residual within 2.5 % for standard_surface, 4 % for OpenPBR). Arnold's OpenPBR
+#    subsurface is 5 % darker than Cycles' at white, so it has its own curve.
+#  * Arnold's diffusion type (0) is matched by Cycles' burley, which scales its radius by 1/(4 pi):
+#    factor 16 and its own colour curve.
+# Arnold standard_surface and OpenPBR both mix diffuse and subsurface by the subsurface weight with
+# separate colours, which a Principled BSDF cannot do (one base colour feeds both). The material is
+# authored as two Principled BSDFs mixed by the weight (see _subsurface_lobes).
+# ---------------------------------------------------------------------------
+
+# subsurface colour -> Cycles base colour of the subsurface lobe: c * (a + c * (b + c * d)), clamped to
+# [0, 1] (a quadratic gain fitted on grey ramps, see above).
+SSS_RW_CURVE = (1.2425, -0.396, 0.1872)
+SSS_OPENPBR_CURVE = (1.177, 0.1346, -0.4031)
+SSS_DIFFUSION_CURVE = (1.06, -0.15, 0.0)   # burley, grey 0.1-1: c * (1.06 - 0.15 c)
+# Arnold subsurface_type enum -> (Cycles subsurface_method, factor on Arnold's radius * scale, colour curve).
+SSS_TYPES = {
+    0: ("burley", 16.0, SSS_DIFFUSION_CURVE),      # diffusion
+    1: ("random_walk", 1.0, SSS_RW_CURVE),         # randomwalk (Arnold's default)
+    2: ("random_walk", 1.0, SSS_RW_CURVE),         # randomwalk_v2
+}
+OPENPBR_SSS = ("random_walk", 1.0, SSS_OPENPBR_CURVE)   # openPBRSurface has no type: Arnold uses randomwalk v3
+
+
+def sss_albedo(color, curve=SSS_RW_CURVE):
+    """Colour fed to Cycles' subsurface lobe so that its albedo matches Arnold's subsurface_color."""
+    a, b, d = curve
+    return tuple(min(1.0, max(0.0, c * (a + c * (b + c * d)))) for c in color)
+
+
+def _optional(get, attr, default):
+    try:
+        value = get(attr)
+    except (KeyError, RuntimeError, TypeError, ValueError):
+        return default
+    return default if value is None else value
+
+
+# ---------------------------------------------------------------------------
+# Coat: Arnold (kick 7.5.4, 6 Dec 2026) -> Cycles Principled BSDF
+#
+# Measured on the sweep rig (grey sphere, per-pixel against kick; every relation below was checked at
+# several coat weights, IORs and base colours):
+#  * Standard Surface coat_affect_color: base colour and subsurface colour are raised to the power
+#    1 + coat * coat_affect_color (the spec formula, within 0.3 % per pixel). The base weight multiplies
+#    the result.
+#  * Standard Surface coat_affect_roughness: the squared specular roughness is mixed towards 1 by
+#    w = coat * affect * coat_roughness^2: r' = sqrt(r^2 + (1 - r^2) * w). Fitted (the spec writes
+#    mix(r, 1, coat * affect * coat_roughness), which is 0.05-0.1 too rough in kick): on 16 dielectric
+#    (r, coat_roughness, affect, coat) combinations in Cycles against kick the best Cycles roughness is
+#    within 0.03 of it, on rough metal highlights within 0.02. Diffuse roughness is not affected.
+#  * Standard Surface coat_color multiplies everything under the coat by exactly the colour, at every
+#    angle (exponent 1.000 from centre to rim, for diffuse, metal and specular alike). OpenPBR's
+#    coat_color depends mildly on the angle: exponent (1 + 1 / cos(theta_t)) / 2 (theta_t the refraction
+#    angle in the coat), half of the excess over normal incidence that Cycles applies (measured at coat
+#    IOR 1.3-3.0, within 0.01 in the exponent). Cycles' coat_tint is a path-length absorption,
+#    tint ^ (1 / cos(theta_t)) (svm/closure.h, bsdf_coat_setup: slab_color_at_angle, applied once to every
+#    lower layer), so the colour is pre-compensated per pixel at authoring (see _Network.coat_tint).
+#  * OpenPBR coat_darkening: the diffuse base albedo a becomes a * lerp(1, (1 - Ki) / (1 - Ki * a), s)
+#    with s = coat_darkening * coat_weight^2, Ki = 1 - (1 - Ks) / IOR^2 and Ks the cosine-weighted
+#    Fresnel reflectance of the coat (the OpenPBR spec's internal reflection; within 0.3 % at IOR 1.3-2,
+#    albedo 0.1-0.95; the weight enters squared, measured at 0.25-0.75). Cycles has no darkening, so it
+#    lands 1.9x too bright at coat 1 on a mid grey. Arnold darkens metals by ~5 %: not mapped, the
+#    darkening is scaled by (1 - metallic).
+#  * OpenPBR base specular under the coat: Arnold takes the specular IOR relative to the coat IOR, so the
+#    dielectric reflection is 0.03 of the uncoated one at 1.5 under 1.6 (Cycles keeps it at 0.95); see
+#    coat_specular_scale. Standard Surface does not do this (coat IOR sweeps match without it).
+#
+# Textured inputs (tests/verify_cycles_textured_layers.py, 6 Dec 2026). Every relation above, and the sheen colour
+# factor below, is a function of several shader inputs. A plug that carries a texture has no value to put into it
+# (Maya's getAttr on a connected plug returns the texture at one arbitrary point), so the mapping marks the derived
+# value (``_darken_px``, ``_coat_power_px``, ``_coat_roughen_px``, ``_coat_specular_px``, ``_sheen_gain_px``, see
+# openpbr_to_principled, standard_to_principled and finish_sheen) and _author_one_principled builds it per pixel with
+# the same formulas from the authored textures and the remaining constants (_Network.coat_darkening_strength,
+# coat_power, coat_roughen_weight, coat_roughened, coat_specular_factor, sheen_base_gain). coatDarkening,
+# specularWeight (OpenPBR), coatAffectColor and coatAffectRoughness (Standard Surface) are inputs of these relations
+# and can carry textures too. Not per pixel: the IORs. A textured specular or coat IOR is replaced, in the derived
+# values, by the attribute's default and a warning says so (_textured_iors); the IOR socket itself keeps the texture.
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Sheen: Arnold (kick 7.5.4, 6 Dec 2026) -> Cycles Principled BSDF
+#
+# Standard Surface sheen (aiStandardSurface, standardSurface):
+#  * Arnold's lobe is a Charlie-style microfibre distribution (dark where the normal is the half vector,
+#    bright at grazing angles), Cycles' is Zeltner's LTC sheen (flatter). The two are not the same shape and
+#    no parameter makes them so, but they can share the directional albedo E(mu) (the energy that the lobe
+#    takes from the layers below, and, under an environment, its brightness). Arnold's E(mu, roughness) was
+#    measured from the loss of a grey diffuse base (kick, 19 roughness values, 7 view-angle bins: it does not
+#    depend on the light, the base colour or, linearly, on the weight) and Cycles' from the same render
+#    on a grid of 29 sheen_roughness values. One cubic rc(roughness) and one gain g reproduce Arnold's
+#    albedo within 1-2 % (rms, relative) at roughness 0.5-1, 4 % at 0.3, 9 % at 0.1 (where the lobe is
+#    weak). The lobe radiance then agrees under a dome light; under a directional light Arnold's dark spot at
+#    the half vector is missing from Cycles (sheen on black base: relative error 0.2-0.3 rms, but the lobe
+#    is a small part of the image on a lit base).
+#  * Arnold lets the sheen layer take energy from the diffuse and subsurface lobes only, by the same
+#    weight whatever the sheen colour (a black colour: none), and leaves the specular, coat and metal lobes
+#    alone. Cycles puts sheen on top of every other layer, scaled by the largest sheen colour channel.
+#    Those differences are open items.
+# OpenPBR fuzz is Zeltner's model in Arnold too (the same roughness and weight, ratio 1.00 on a sheen-only
+# sphere at roughness 0.5-1) and stays a direct copy.
+# ---------------------------------------------------------------------------
+
+# Standard Surface sheen_roughness -> Cycles sheen_roughness, cubic (highest power first), and the gain on
+# the sheen weight (applies to the lobe and to the energy it takes).
+SHEEN_ROUGHNESS_POLY = (0.41, -1.1196, 1.1894, 0.3235)
+SHEEN_GAIN = 0.92
+# Mean Cycles sheen albedo E (sheen_weight 1, white) over the lit sphere against sheen_roughness, cubic
+# (highest power first, fitted on 29 roughness values 0.3-1, within 0.001; the lobe is nil below 0.3).
+SHEEN_ALBEDO_POLY = (-0.8009, 1.96, -0.8553, 0.1102)
+
+# Share of Cycles' angle dependent coat colour exponent (1 / cos(theta_t) - 1) that Arnold keeps: none for
+# Standard Surface (exponent 1 at every angle), half for OpenPBR.
+COAT_TINT_ANGLE = {"standard": 0.0, "openpbr": 0.5}
+# Underscore parameters that every subsurface lobe keeps (see _subsurface_lobes).
+_LOBE_PARAMS = ("_coat_tint_angle", "_sheen_base_gain", "_sheen_metal", "_sheen_gain_px", "_coat_roughen_px",
+                "_coat_affect_roughness", "_coat_specular_px", "_coat_darkening_d", "_coat_affect_color")
+
+
+@lru_cache(maxsize=64)
+def coat_internal_reflectance(ior: float) -> float:
+    """OpenPBR Ki: diffuse reflectance seen from below the coat, 1 - (1 - Ks) / IOR^2, with Ks the
+    cosine-weighted dielectric Fresnel reflectance of the coat from outside."""
+    ior = max(float(ior), 1.0)
+    steps, ks = 400, 0.0
+    for i in range(steps):
+        c = (i + 0.5) / steps
+        sin2_t = (1.0 - c * c) / (ior * ior)
+        t = math.sqrt(1.0 - sin2_t)
+        rs = ((c - ior * t) / (c + ior * t)) ** 2
+        rp = ((ior * c - t) / (ior * c + t)) ** 2
+        ks += 0.5 * (rs + rp) * 2.0 * c / steps
+    return 1.0 - (1.0 - ks) / (ior * ior)
+
+
+def coat_roughened(roughness, weight) -> float:
+    """Specular roughness under a rough coat (coat_affect_roughness): r^2 is mixed towards 1 by weight
+    (coat * affect * coat_roughness^2), r' = sqrt(r^2 + (1 - r^2) * weight)."""
+    r = max(0.0, min(1.0, float(roughness)))
+    return math.sqrt(r * r + (1.0 - r * r) * weight)
+
+
+def coat_specular_scale(ior, coat_ior, coat_weight) -> float:
+    """Factor on the base dielectric reflectance F0 under an OpenPBR coat. Arnold takes the specular IOR
+    relative to the coat's, F0((ior / coat_ior)): 0.026 of the uncoated F0 at 1.5 under 1.6, 0.5 under 2.0
+    (measured at coat IORs 1.3-2.0, within 5 %). The coat weight mixes it in with the exponent 0.8
+    (fitted on weights 0.25-0.75, where the mix of F0 itself would be up to 30 % too bright)."""
+    ior, coat_ior = max(float(ior), 1.0), max(float(coat_ior), 1.0)
+    weight = max(0.0, min(1.0, float(coat_weight))) ** 0.8
+    if ior <= 1.0 + 1e-6 or weight <= 0.0:
+        return 1.0
+    f0 = ((ior - 1.0) / (ior + 1.0)) ** 2
+    relative = ior / coat_ior
+    f0_relative = ((relative - 1.0) / (relative + 1.0)) ** 2
+    return 1.0 - weight + weight * f0_relative / f0
+
+
+def sheen_roughness_curve(roughness) -> float:
+    """Cycles sheen_roughness that gives the albedo of Arnold's Standard Surface sheen_roughness, see
+    SHEEN_ROUGHNESS_POLY."""
+    r = max(0.0, min(1.0, float(roughness)))
+    a, b, c, d = SHEEN_ROUGHNESS_POLY
+    return max(0.0, min(1.0, ((a * r + b) * r + c) * r + d))
+
+
+def sheen_albedo(roughness) -> float:
+    """Mean directional albedo of Cycles' sheen lobe at weight 1 (see SHEEN_ALBEDO_POLY)."""
+    r = max(0.3, min(1.0, float(roughness)))
+    a, b, c, d = SHEEN_ALBEDO_POLY
+    return max(0.0, ((a * r + b) * r + c) * r + d)
+
+
+def sheen_base_gain(weight, tint, roughness) -> float:
+    """Factor on the base colour that makes Cycles' sheen take the energy Arnold's does.
+
+    Arnold's sheen layer takes 1 - w * E(mu) from the diffuse lobe whatever the sheen colour (nil only for a
+    black one). Cycles takes 1 - w * max(tint) * E(mu): a darker colour takes too little. The base colour is scaled
+    by the ratio of the two, with E taken at its mean over the lit sphere (the ratio hardly depends on the view
+    angle: the constant matches a per-pixel one within 2 % on the sweep sphere, tint 0.3-0.7, roughness 0.3-1)."""
+    weight = max(0.0, float(weight))
+    top = max((float(c) for c in tint), default=0.0)
+    if weight <= 0.0 or top <= 1e-6 or abs(top - 1.0) <= 1e-4:
+        return 1.0
+    e = min(0.95, weight * sheen_albedo(roughness))
+    return max(0.2, min(2.0, (1.0 - e) / max(0.05, 1.0 - top * e)))
+
+
+def finish_sheen(out: dict, *, standard: bool, textured=frozenset()) -> None:
+    """Sheen part of a mapping (needs sheen_weight, sheen_roughness, sheen_tint, metallic in out).
+
+    standard: Standard Surface sheen (weight gain, roughness curve, fading with metalness, see the Sheen
+    section); else OpenPBR fuzz, a direct copy. Both get the base colour factor for a sheen colour below white.
+    A material without sheen is left as it was (the legacy Maya shaders, which Arnold draws as Standard
+    Surface, and their OpenPBR conversions map alike).
+
+    textured: the principled sockets that carry a texture (the values in out are then the plug's evaluated Maya
+    value, one arbitrary texel). A textured weight is a sheen of its own whatever the constant; the base colour
+    factor depends on weight, colour, roughness and (Standard Surface) metalness, so with any of them textured
+    it is built per pixel (``_sheen_gain_px``, see _Network.sheen_base_gain) instead of from the constants."""
+    if "sheen_weight" not in textured and float(out["sheen_weight"]) <= 0.0:
+        return
+    metal = 1.0
+    if standard:
+        out["sheen_weight"] = SHEEN_GAIN * float(out["sheen_weight"])
+        out["sheen_roughness"] = sheen_roughness_curve(out["sheen_roughness"])
+        out["_sheen_metal"] = True        # authored as weight * (1 - metallic), see _author_one_principled
+        metal = 1.0 - max(0.0, min(1.0, float(out["metallic"])))
+    varying = {"sheen_weight", "sheen_roughness", "sheen_tint"} | ({"metallic"} if standard else set())
+    if varying & set(textured):
+        out["_sheen_gain_px"] = True
+        return
+    gain = sheen_base_gain(float(out["sheen_weight"]) * metal, out["sheen_tint"], out["sheen_roughness"])
+    if gain != 1.0:
+        out["_sheen_base_gain"] = gain
+
+
+# ---------------------------------------------------------------------------
+# Transmission: Arnold (kick 7.5.4, 6 Dec 2026) -> Cycles Principled BSDF
+#
+# Measured with kick against Cycles on slabs (a plane or a box over a grey ground, one distant light or a
+# white dome; tests/verify_cycles_transmission.py keeps the character-regime checks):
+#  * Shadow rays: Arnold's shadow of a glass-like surface (aiStandardSurface's `caustics` is off by default, and
+#    MtoA writes no `opaque`) is the transparency approximation: the ray passes, attenuated by
+#    transmission * transmission_color (tinted once per surface crossed, so a box casts colour^2, a plane colour)
+#    and by a Fresnel-like loss of 0 at normal incidence, 4 % at 45 degrees, 9 % at 60 (IOR 1.5; it grows with
+#    the IOR). The opaque rest (1 - transmission) blocks the light. Rough glass casts the same shadow as clear
+#    glass, thin-walled and solid surfaces too, openPBRSurface as well. Cycles' Principled glass blocks shadow
+#    rays (the light reaches the surface behind only by caustic paths): the ground under a glass sphere was 0.3-0.45
+#    of Arnold's, the shadow noisy, an eye's iris and sclera behind a cornea 0.03 of Arnold's with fireflies.
+#  * Diffuse rays: a diffuse bounce that hits glass sees it the same way (a white dome under a glass box lights
+#    the ground at 0.99 of the open sky; a coloured box attenuates by colour^2, whatever the refraction):
+#    no caustics. Cycles' default caustics bend those rays through the glass to the lights instead (noise).
+#  * Camera, glossy and refracted rays see the glass lobe: the colour is applied per surface crossed there too
+#    (a box seen at normal incidence gives colour^2 on a lit ground).
+# So the material is two things in Cycles: the glass closure (camera and glossy rays) and, for shadow rays and
+# rays that already have a diffuse bounce (Light Path: is_shadow_ray, diffuse_depth), a Transparent BSDF of the
+# colour transmission_color: the glass lobe is a mix of the two by that switch. Scene-level caustic switches are
+# not used (they would also drop caustic reflections Arnold keeps and cover every material).
+#
+# Colour. Cycles' Principled glass tints sqrt(base_color) per interface (svm/closure.h, generalized_schlick_setup:
+# a solid crossed twice gets base_color) and base_color per surface when thin_wall is on (bsdf_thin_glass_setup:
+# one tint per surface); Arnold tints transmission_color per surface in both. The glass lobe therefore gets
+# base_color = colour^2 (solid) or colour (thin-walled). The base colour of the opaque rest, which the old
+# mapping blended with the transmission colour (so a red base under a blue glass came out purple, and a coloured
+# glass 1.4x too bright), is not touched.
+# Weight. Standard Surface and OpenPBR mix the opaque base (diffuse, subsurface, sheen) and the transmission by
+# the weight under one specular/coat stack; Cycles' Principled BSDF does as well but with one base colour for both. A
+# material with 0 < weight < 1 (or a weight texture) is authored as two Principled BSDFs mixed by the weight: the
+# rest (transmission 0) and the glass (transmission 1, the colour above), see _transmission_lobes. At weight 1
+# the glass lobe stands alone, at weight 0 nothing changes.
+#
+# Not mapped, measured (kick 7.5.4, distant light 30 / 70 degrees and a dome, sphere interior Cycles/Arnold):
+#  * transmissionExtraRoughness. Arnold adds it to the roughness of the transmission lobe only (a checker seen through
+#    a box has the contrast of specular_roughness + extra); Cycles has one roughness for reflection and refraction, and
+#    a rough refraction is light-sampled through the surface (the shadow rays pass the back wall, which is what the
+#    switch above makes them do). Adding the extra roughness to the glass lobe lit the sphere 3.8x (extra 0.3, distant
+#    30), 4.8x (distant 70) and 12x (extra 0.8) where Arnold's glass stays clear; under a dome it moved 0.95 -> 1.01 and
+#    0.84 -> 1.24. Ignored with a warning, which keeps the sphere within 1.03-1.13 under a distant light.
+#  * Rough glass itself (specular_roughness 0.05-0.4) had the same through-the-surface light sampling: a sphere under a
+#    distant light read 1.64x Arnold at roughness 0.05, 1.5x at 0.2 (30 and 70 degrees), 2.2-3.6x at 0.4, 2.5-3.3x lit
+#    from behind (160 degrees, 35 above the ground), a thin-walled plate 1.5-1.9x. A shadow ray from inside the glass
+#    cannot be told from a legitimate one at the back wall (an iris behind a cornea sees the same first hit), so
+#    the inner surface is made smooth instead: a ray inside the glass (Geometry backfacing) meets the same Principled
+#    with roughness 0, whose delta lobes are not light-sampled (_author_glass). Measured against the rough front face
+#    only: roughness 0.05 at 30 degrees 1.64 -> 0.92, 0.2 at 70 degrees 1.52 -> 1.05, 0.4 at 70 degrees 3.62 -> 1.05,
+#    back light 3.25 / 2.45 / 1.92 (0.05 / 0.2 / 0.4) -> 1.05 / 1.01 / 1.07, coloured glass at 30 degrees 1.51 -> 0.94,
+#    thin-walled plate at 30 / 70 degrees 1.54 / 1.89 -> 1.01 / 1.08, an eye and the clear glass not at all. The cost: the
+#    inner reflection of rough glass is gone, which leaves it dark where Arnold keeps it (roughness 0.2 at 30 degrees
+#    1.51 -> 0.65, 0.4 at 30 degrees 2.22 -> 0.73, a dome 0.98 -> 0.95 and 1.05 -> 0.91) and rougher inner
+#    surfaces than the front are not possible. A textured roughness is dropped on the back face (constant 0).
+#  * Transmission depth and scatter, and a textured transmission colour, are not mapped either (transmissionDepth warns).
+# ---------------------------------------------------------------------------
+
+TRANSMISSION_EPSILON = 1e-6
+# Fresnel-like loss of Arnold's shadow-ray transmission per surface crossed, fitted on kick (IOR 1.5 plates at
+# 15-60 degrees and sphere shadows at 6-77 degrees, within 0.01; IOR 1.376 and 2.0 within 0.02): 1 - S = a (A x + B x^2)
+# with x = 1 - cos(theta) at the surface and a = (F0 / 0.04) ^ 0.74 for F0 = ((ior - 1) / (ior + 1))^2. Fitted, not
+# derived: Arnold's value is 0 at normal incidence, where a Fresnel loss would be 4 %.
+TRANSMISSION_LOSS = (0.0993, 0.1634)
+TRANSMISSION_LOSS_IOR_EXPONENT = 0.74
+
+
+def transmission_loss_scale(ior) -> float:
+    """The factor a of TRANSMISSION_LOSS for a specular IOR (1 at IOR 1.5, 0 without a refractive step)."""
+    ior = max(float(ior), 1.0)
+    f0 = ((ior - 1.0) / (ior + 1.0)) ** 2
+    return (f0 / 0.04) ** TRANSMISSION_LOSS_IOR_EXPONENT
+
+
+def transmission_pass(color, ior, cos_theta) -> tuple:
+    """Per-channel attenuation of a shadow ray (or a ray after a diffuse bounce) through one glass surface in Arnold:
+    transmission colour times 1 - a (A x + B x^2), x = 1 - cos(theta). The Cycles network computes the same."""
+    x = 1.0 - max(0.0, min(1.0, float(cos_theta)))
+    a = transmission_loss_scale(ior)
+    loss = min(1.0, a * x * (TRANSMISSION_LOSS[0] + TRANSMISSION_LOSS[1] * x))
+    return tuple(float(c) * (1.0 - loss) for c in color)
+
+
+def transmission_glass_color(color, thin_wall) -> tuple:
+    """Cycles base colour of the glass lobe that gives Arnold's transmission_color per surface crossed: colour^2
+    for a solid (Cycles tints sqrt(base) per interface), colour for a thin-walled surface (base per surface)."""
+    color = tuple(max(0.0, min(1.0, float(c))) for c in color)
+    return color if thin_wall else tuple(c * c for c in color)
+
+
+def finish_transmission(out: dict, get, color_attr: str, into: dict | None = None) -> None:
+    """Transmission part of a mapping (needs transmission_weight; thin_wall is read when authoring).
+
+    Keeps the transmission colour (``_trans_color``) next to the weight; the glass lobe is built from it when the
+    material is authored. A material without transmission is left as it was. ``into`` receives the value instead of
+    ``out`` (a transmission weight texture on a shader whose constant weight is 0)."""
+    if float(out["transmission_weight"]) <= 0.0:
+        return
+    target = out if into is None else into
+    target["_trans_color"] = tuple(float(c) for c in get(color_attr))
+
+
+def _raised(color, power) -> float:
+    """colour ^ power of one channel (Standard Surface coat_affect_color)."""
+    return max(float(color), 0.0) ** power if power != 1.0 else float(color)
+
+
+def coat_darkening_strength(coat_weight, darkening, metallic) -> float:
+    """lerp weight of the darkened albedo: coat_darkening * coat_weight^2, off for metal."""
+    coat = max(0.0, min(1.0, float(coat_weight)))
+    return max(0.0, min(1.0, float(darkening))) * coat * coat * (1.0 - max(0.0, min(1.0, float(metallic))))
+
+
+def coat_darkened(color, ior, strength) -> tuple:
+    """Diffuse albedo under the coat with OpenPBR coat darkening applied (per channel)."""
+    ki = coat_internal_reflectance(ior)
+    return tuple(c * (1.0 - strength + strength * (1.0 - ki) / (1.0 - ki * min(c, 1.0)))
+                 if strength > 0.0 and c > 0.0 else c for c in color)
+
+
+def coat_subsurface_color(params: dict, color) -> tuple:
+    """Subsurface colour under the coat, before the albedo curve: Standard Surface coat_affect_color raises it
+    like the base colour; OpenPBR coat darkening darkens the subsurface albedo like the diffuse one (Arnold
+    does both: an OpenPBR skin under coat 1 is 1.1x (red) to 1.7x (blue) too bright in Cycles without it)."""
+    power = float(params.get("_coat_color_power", 1.0))
+    color = tuple(_raised(c, power) for c in color)
+    if params.get("_coat_darkening"):
+        ior, strength = params["_coat_darkening"]
+        color = tuple(coat_darkened(color, ior, strength))
+    return color
+
+
+def subsurface_method(sss_type) -> tuple:
+    """(Cycles subsurface_method, radius factor, colour curve) for an Arnold subsurface_type enum value."""
+    return SSS_TYPES.get(int(sss_type), SSS_TYPES[1])
+
+
+def openpbr_to_principled(get, *, standard_coat: bool = False, textured=frozenset()) -> dict:
     """Map openPBRSurface values (get(attr) -> float or 3-tuple) to principled_bsdf inputs.
 
     Cycles' Principled BSDF is based on OpenPBR, so most inputs copy across. Differences:
-    base weight multiplies base colour; transmission and subsurface tint come from base colour
-    in Cycles, so their OpenPBR colours are blended into it by weight; specular weight 1.0
-    corresponds to Specular IOR Level 0.5; thin-film thickness is micrometres in OpenPBR and
+    base weight multiplies base colour; transmission tint comes from base colour in Cycles, so the
+    OpenPBR transmission colour is blended into it by weight; the subsurface colour stays separate
+    (``_subsurface_color``, with its albedo ``_subsurface_curve``) and is authored as its own
+    Principled BSDF, see sss_albedo; specular
+    weight 1.0 corresponds to Specular IOR Level 0.5; thin-film thickness is micrometres in OpenPBR and
     nanometres in Cycles; emission luminance in nits is scaled down as in the RDLA exporter.
+
+    standard_coat keeps the Standard Surface coat (no darkening, base specular IOR not relative to the coat
+    IOR, coat colour at every angle): the legacy Maya shaders go through these OpenPBR values, and Arnold
+    renders them through MtoA's standard_surface.
+
+    textured: the keys of the Moldavite material's textures (principled sockets, plus ``_coat_darkening`` for
+    coatDarkening; ``specular_ior_level`` for specularWeight). A value that is textured is, in ``get``, only
+    the plug's evaluated Maya value (one arbitrary texel), so a derived value (coat darkening, the specular
+    level under the coat, the sheen colour factor) must not be computed from it: with a texture among its inputs
+    the derived value is built per pixel when the material is authored (the ``_darken_px``, ``_coat_specular_px``
+    and ``_sheen_gain_px`` markers), from the same formulas as the constant mapping.
     """
     out: dict = {}
     for attr, socket in DIRECT.items():
@@ -255,10 +639,50 @@ def openpbr_to_principled(get) -> dict:
         out[socket] = tuple(get(attr))
     bw = float(get("baseWeight"))
     base = [c * bw for c in get("baseColor")]
+    darkening_attr = _optional(get, "coatDarkening", 1.0)
+    coat_on = "coat_weight" in textured or float(out["coat_weight"]) > 0.0
+    if (not standard_coat and coat_on and ("_coat_darkening" in textured or float(darkening_attr) > 0.0)
+            and {"coat_weight", "metallic", "_coat_darkening"} & set(textured)):
+        # s = coatDarkening * coat_weight^2 * (1 - metallic) per pixel (_Network.coat_darkening_strength). The
+        # base colour (and the subsurface colour) go through the per-pixel darkening, the base weight before it
+        # (see _base_chain), so the constant is the raw colour.
+        out["_darken_px"] = True
+        out["_coat_darkening_d"] = float(darkening_attr)
+        base = list(get("baseColor"))
+    else:
+        darkening = 0.0 if standard_coat else coat_darkening_strength(
+            out["coat_weight"], darkening_attr, out["metallic"])
+        if darkening > 0.0:
+            base = coat_darkened(base, out["coat_ior"], darkening)
+            out["_coat_darkening"] = (out["coat_ior"], darkening)
+    out["_coat_tint_angle"] = COAT_TINT_ANGLE["standard" if standard_coat else "openpbr"]
     out["base_color"] = tuple(_blend_tints(base, _tint_blends(get, OPENPBR_TINTS)))
-    out["specular_ior_level"] = 0.5 * float(get("specularWeight"))
-    out["subsurface_scale"] = float(get("subsurfaceRadius"))
+    finish_transmission(out, get, "transmissionColor")
+    specular_weight = float(get("specularWeight"))
+    if standard_coat:
+        out["specular_ior_level"] = 0.5 * specular_weight
+    elif "coat_weight" in textured:
+        # 0.5 * specularWeight * (1 - w^0.8 + w^0.8 * F0rel / F0) per pixel; F0rel / F0 is coat_specular_scale at
+        # weight 1 (_Network.coat_specular_factor). A textured specularWeight is a texture of 0.5 * its value.
+        out["specular_ior_level"] = 0.5 * specular_weight
+        ratio = coat_specular_scale(out["ior"], out["coat_ior"], 1.0)
+        if abs(ratio - 1.0) > 1e-9:
+            out["_coat_specular_px"] = ratio
+        if "specular_ior_level" in textured:
+            out["_specular_scale"] = 1.0
+    else:
+        scale = coat_specular_scale(out["ior"], out["coat_ior"], out["coat_weight"])
+        out["specular_ior_level"] = 0.5 * specular_weight * scale
+        if "specular_ior_level" in textured:
+            out["_specular_scale"] = scale       # the texture is scaled by 0.5 * scale (see read_material)
+    method, factor, curve = OPENPBR_SSS
+    out["subsurface_method"] = method
+    out["subsurface_scale"] = float(get("subsurfaceRadius")) * factor
     out["subsurface_radius"] = tuple(get("subsurfaceRadiusScale"))
+    out["subsurface_anisotropy"] = max(-1.0, min(1.0, float(_optional(get, "subsurfaceScatterAnisotropy", 0.0))))
+    if out["subsurface_weight"] > 0.0:
+        out["_subsurface_color"] = coat_subsurface_color(out, _optional(get, "subsurfaceColor", (1.0, 1.0, 1.0)))
+        out["_subsurface_curve"] = curve
     film = float(get("thinFilmWeight"))
     out["thin_film_thickness"] = 1000.0 * float(get("thinFilmThickness")) if film > 0 else 0.0
     lum = float(get("emissionLuminance"))
@@ -266,6 +690,7 @@ def openpbr_to_principled(get) -> dict:
     out["emission_strength"] = lum / 1000.0 if lum > 20.0 else lum
     out["alpha"] = float(get("geometryOpacity"))
     out["thin_wall"] = 1 if float(get("geometryThinWalled")) > 0.5 else 0
+    finish_sheen(out, standard=standard_coat, textured=textured)
     try:
         out["anisotropic_rotation"] = float(get("specularRotation"))
     except (KeyError, RuntimeError, TypeError, ValueError):
@@ -273,16 +698,23 @@ def openpbr_to_principled(get) -> dict:
     return out
 
 
-OPENPBR_TINTS = (("transmissionWeight", "transmissionColor"), ("subsurfaceWeight", "subsurfaceColor"))
-STANDARD_TINTS = (("transmission", "transmissionColor"), ("subsurface", "subsurfaceColor"))
+# Base colour tints blended in by weight. Transmission is not one of them any more: the transmission colour
+# lives in its own glass lobe (see the Transmission section).
+OPENPBR_TINTS = ()
+STANDARD_TINTS = ()
 
 
-def standard_to_principled(get) -> dict:
+def standard_to_principled(get, *, textured=frozenset()) -> dict:
     """Map Autodesk Standard Surface values (standardSurface, aiStandardSurface) to principled_bsdf.
 
-    Same rules as OpenPBR: base weight multiplies base colour, transmission and subsurface colours
-    are blended into it, specular weight 1.0 is Specular IOR Level 0.5. Thin-film thickness is
+    Same rules as OpenPBR: base weight multiplies base colour, the transmission colour is blended
+    into it, the subsurface colour stays separate, specular weight 1.0 is Specular IOR Level 0.5. Thin-film thickness is
     nanometres in both. Opacity is a colour in Standard Surface; Cycles' alpha is its mean.
+
+    textured: the keys of the Moldavite material's textures (see openpbr_to_principled; ``_coat_affect_color`` and
+    ``_coat_affect_roughness`` for coatAffectColor and coatAffectRoughness). The colour power and the rough
+    coat's roughness are built per pixel (``_coat_power_px``, ``_coat_roughen_px``) when coat, affect or coat
+    roughness is textured.
     """
     out: dict = {}
     for attr, socket in STANDARD_DIRECT.items():
@@ -297,9 +729,45 @@ def standard_to_principled(get) -> dict:
     out["diffuse_roughness"] = -out["diffuse_roughness"] if out["diffuse_roughness"] > 0.0 else 0.0
     for attr, socket in STANDARD_COLORS.items():
         out[socket] = tuple(get(attr))
+    finish_sheen(out, standard=True, textured=textured)
     bw = float(get("base"))
-    base = [c * bw for c in get("baseColor")]
+    coat = max(0.0, min(1.0, out["coat_weight"]))
+    coat_on = "coat_weight" in textured or coat > 0.0
+    affect_color = max(0.0, float(_optional(get, "coatAffectColor", 0.0)))
+    if coat_on and ("_coat_affect_color" in textured or affect_color > 0.0) \
+            and {"coat_weight", "_coat_affect_color"} & set(textured):
+        # base and subsurface colour ^ (1 + coat * affect) per pixel (_Network.coat_power); the base weight is
+        # applied after the power (see _base_chain), so the constant is the raw colour.
+        out["_coat_power_px"] = True
+        out["_coat_affect_color"] = affect_color
+        base = list(get("baseColor"))
+    else:
+        power = 1.0 + coat * affect_color
+        if power != 1.0:
+            out["_coat_color_power"] = power
+        base = [bw * _raised(c, power) for c in get("baseColor")]
+    affect_roughness = max(0.0, min(1.0, float(_optional(get, "coatAffectRoughness", 0.0))))
+    if coat_on and ("_coat_affect_roughness" in textured or affect_roughness > 0.0) \
+            and ("coat_roughness" in textured or out["coat_roughness"] > 0.0) \
+            and {"coat_weight", "_coat_affect_roughness", "coat_roughness"} & set(textured):
+        # r' = sqrt(r^2 + (1 - r^2) * coat * affect * coat_roughness^2) per pixel (_Network.coat_roughened)
+        out["_coat_roughen_px"] = True
+        out["_coat_affect_roughness"] = affect_roughness
+    else:
+        rough = coat * affect_roughness * max(0.0, min(1.0, out["coat_roughness"])) ** 2
+        if rough > 0.0:
+            out["_coat_roughen"] = rough
+            out["roughness"] = coat_roughened(out["roughness"], rough)
+    out["_coat_tint_angle"] = COAT_TINT_ANGLE["standard"]
     out["base_color"] = tuple(_blend_tints(base, _tint_blends(get, STANDARD_TINTS)))
+    finish_transmission(out, get, "transmissionColor")
+    method, factor, curve = subsurface_method(_optional(get, "subsurfaceType", 1))
+    out["subsurface_method"] = method
+    out["subsurface_scale"] *= factor
+    out["subsurface_anisotropy"] = max(-1.0, min(1.0, float(_optional(get, "subsurfaceAnisotropy", 0.0))))
+    if out["subsurface_weight"] > 0.0:
+        out["_subsurface_color"] = coat_subsurface_color(out, _optional(get, "subsurfaceColor", (1.0, 1.0, 1.0)))
+        out["_subsurface_curve"] = curve
     out["specular_ior_level"] = 0.5 * float(get("specular"))
     out["thin_film_thickness"] = float(get("thinFilmThickness"))
     opacity = tuple(get("opacity"))
@@ -687,17 +1155,23 @@ def pbr_to_principled(pbr: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 # Shader attribute -> principled socket for which a texture connection is carried over.
+# The keys that start with an underscore are no principled sockets: inputs of a derived mapping (coat darkening,
+# coat colour and roughness affect), each carried as a texture of its own and used per pixel by the mapping.
+# specularWeight is a texture of the specular IOR level (0.5 * weight, see openpbr_to_principled).
 OPENPBR_TEXTURED = {"baseColor": "base_color", **DIRECT, **COLORS, "emissionColor": "emission_color",
-                    "geometryOpacity": "alpha"}
-STANDARD_TEXTURED = {"baseColor": "base_color", **STANDARD_DIRECT, **STANDARD_COLORS, "opacity": "alpha"}
+                    "geometryOpacity": "alpha", "subsurfaceColor": SSS_COLOR,
+                    "specularWeight": "specular_ior_level", "coatDarkening": "_coat_darkening"}
+STANDARD_TEXTURED = {"baseColor": "base_color", **STANDARD_DIRECT, **STANDARD_COLORS, "opacity": "alpha",
+                     "subsurfaceColor": SSS_COLOR,
+                     "coatAffectColor": "_coat_affect_color", "coatAffectRoughness": "_coat_affect_roughness"}
 _OUTPUT_BY_PLUG = {"outAlpha": "alpha", "outColorR": "r", "outColorG": "g", "outColorB": "b", "outColor": "color"}
 _SKIPPED_SHADERS = ("usdPreviewSurface",)
 _OPENPBR_CONSTANTS = {
-    "baseWeight", "specularWeight", "transmissionColor", "subsurfaceColor", "subsurfaceRadius",
+    "baseWeight", "transmissionColor", "subsurfaceRadius",
     "subsurfaceRadiusScale", "thinFilmWeight", "thinFilmThickness", "emissionLuminance", "geometryThinWalled",
 }
 _STANDARD_CONSTANTS = {
-    "base", "specular", "transmissionColor", "subsurfaceColor", "thinFilmThickness",
+    "base", "specular", "transmissionColor", "thinFilmThickness",
     "thinWalled", "emission",
 }
 _REDUCED_OPENPBR_CONSTANTS = {
@@ -727,9 +1201,62 @@ _NATIVE_SHADERS = (_LEGACY_TYPES | _LAYER_TYPES | _UNLIT_SHADERS | _HAIR_SHADERS
                    | _AI_STANDARD_SHADERS | _RAY_SWITCH_SHADERS
                    | {"openPBRSurface", "standardSurface", "aiStandardSurface"})
 _COAT_NORMALS = {"coatNormal", "coatNormalCamera", "geometryCoatNormal"}
+# The coat's own normal input of the surface shaders Moldavite reads natively. Unconnected, the coat follows the
+# base normal (Arnold's coat_normal and Cycles' coat_normal socket both default to the shading normal).
+_COAT_NORMAL_ATTRIBUTE = {"aiStandardSurface": "coatNormal", "standardSurface": "coatNormal",
+                          "openPBRSurface": "geometryCoatNormal"}
 _NON_RENDER_INPUTS = {"message", "hardwareShader", "hardwareColor"}
 _VALUE_FALLBACK = "Cycles uses the evaluated Maya value as a constant"
 _NORMAL_FALLBACK = "Cycles uses the surface normal"
+
+
+# Attribute defaults of the IORs that the derived coat mappings read as constants (used where the plug is textured).
+_IOR_DEFAULTS = {"openPBRSurface": {"specularIOR": 1.5, "coatIOR": 1.6},
+                 "standardSurface": {"specularIOR": 1.5, "coatIOR": 1.5},
+                 "aiStandardSurface": {"specularIOR": 1.5, "coatIOR": 1.5}}
+
+
+def _textured_iors(cmds, shader, kind, textures, incoming, *, params_get, warnings, translator=None) -> dict:
+    """The specular and coat IOR attributes that carry a texture, with the constant the derived coat mappings
+    use for them instead (the attribute default). The coat's darkening (OpenPBR), the base specular level under
+    the coat (OpenPBR) and the angle dependent coat tint are computed from the IOR as a constant, not per
+    pixel; the plug's evaluated value is one arbitrary texel. Warns when the coat is active."""
+    sockets = {"specularIOR": "ior", "coatIOR": "coat_ior"}
+    coat_attr = "coatWeight" if kind == "openPBRSurface" else "coat"
+    standin = {}
+    for attr, socket in sockets.items():
+        if socket not in textures:
+            continue
+        default = None
+        try:
+            listed = cmds.attributeQuery(attr, node=shader, listDefault=True)
+            default = float(listed[0]) if listed else None
+        except (RuntimeError, TypeError, ValueError):
+            default = None
+        standin[attr] = default if default is not None else _IOR_DEFAULTS[kind][attr]
+    if not standin:
+        return standin
+    try:
+        coat_on = "coat_weight" in textures or float(params_get(coat_attr)) > 0.0
+    except (KeyError, RuntimeError, TypeError, ValueError):
+        coat_on = False
+    if coat_on and (kind == "openPBRSurface" or "coatIOR" in standin):
+        for attr, value in standin.items():
+            if kind != "openPBRSurface" and attr != "coatIOR":
+                continue
+            plug = f"{shader}.{attr}"
+            _warn(cmds, warnings, plug, incoming.get(plug), (
+                f"the coat mapping derives its {'darkening, base specular level and ' if kind == 'openPBRSurface' else ''}"
+                f"tint angle from a constant IOR. Cycles uses {value:g} for them (the texture still drives the IOR input)"),
+                translator=translator)
+    return standin
+
+
+def _with_defaults(get, standin: dict):
+    """``get`` with the attributes in standin returning their stand-in constant."""
+    if not standin:
+        return get
+    return lambda attr: standin[attr] if attr in standin else get(attr)
 
 
 def _plain_get(cmds, node):
@@ -1211,12 +1738,21 @@ def _has_alpha_channel(cmds, node: str, translator=None) -> bool:
     return file_has_alpha(cmds, node, path, tiles=tiles)
 
 
-def _base_chain(get, weight_attr: str, tints) -> list:
+def _base_chain(get, weight_attr: str, tints, params: dict | None = None) -> list:
     """Operations applied to a base colour texture so it matches the constant mapping."""
     chain = []
+    params = params or {}
+    if params.get("_coat_color_power"):
+        chain.append(("power", float(params["_coat_color_power"])))
+    elif params.get("_coat_power_px"):
+        chain.append(("power_px",))          # 1 + coat * affect per pixel, see _Network.coat_power
     bw = float(get(weight_attr))
     if abs(bw - 1.0) > 1e-6:
         chain.append(("multiply", (bw, bw, bw)))
+    if params.get("_coat_darkening"):
+        chain.append(("darken", *params["_coat_darkening"]))
+    elif params.get("_darken_px"):
+        chain.append(("darken_px",))         # strength per pixel, see _Network.coat_darkening_strength
     for weight, tint in _tint_blends(get, tints):
         chain.append(("mix", weight, tint))
     return chain
@@ -1266,6 +1802,10 @@ def _normal_warnings(translator, warnings, plug, source, info, trace):
     if trace.get("bump_mode") == 2:
         _warn(cmds, warnings, plug, source, "Cycles treats object-space bump2d normals as tangent-space normals",
               translator=translator)
+    if info.get("is_bump") and not trace.get("height_failed"):
+        _warn(cmds, warnings, plug, source,
+              "Cycles approximates this height bump with an 8-bit Sobel normal map at a fixed strength (bumpDepth and "
+              "the object scale are not applied)", translator=translator)
     if trace.get("height_failed"):
         _warn(cmds, warnings, plug, source,
               "height-to-normal conversion failed. Cycles reads the original image as a tangent-space normal map",
@@ -1296,14 +1836,12 @@ def _normal_warnings(translator, warnings, plug, source, info, trace):
         else:
             fallback = "Cycles uses the tangent-space normal map without this normal-node input"
         _warn(cmds, warnings, dst, src, fallback, translator=translator)
-    if float(info.get("strength", 1.0)) > 2.0:
-        _warn(cmds, warnings, plug, source, "Cycles clamps normal strength to 2", translator=translator)
     if native is None:
         _file_warnings(cmds, warnings, plug, source, trace, info, signal=signal, translator=translator)
 
 
-def _normal_info(cmds, resolver, shader, trace, translator):
-    plug = f"{shader}.normalCamera"
+def _normal_info(cmds, resolver, shader, trace, translator, attr="normalCamera"):
+    plug = f"{shader}.{attr}"
     source = translator.incoming(shader).get(plug)
     if source:
         name = image_name = source.split(".", 1)[0]
@@ -1314,8 +1852,8 @@ def _normal_info(cmds, resolver, shader, trace, translator):
             if kind == "bump2d":
                 mode = int(translator.value(name, "bumpInterp", 0))
             if mode != 0:
-                attr = "input" if kind == "aiNormalMap" else "bumpValue"
-                image = _compound_source(cmds, f"{name}.{attr}", translator.incoming(name), translator)
+                image_attr = "input" if kind == "aiNormalMap" else "bumpValue"
+                image = _compound_source(cmds, f"{name}.{image_attr}", translator.incoming(name), translator)
                 if image:
                     dest, signal = image
                     image_name = signal.split(".", 1)[0]
@@ -1332,7 +1870,8 @@ def _normal_info(cmds, resolver, shader, trace, translator):
                 file = translator.file_settings(image_name)
                 trace.update(file=image_name, placement=file.placer)
             return {"native": texture, "path": texture.path or source, "strength": strength}
-    info = resolver._find_connected_normal_info(shader, diagnostics=trace, translator=translator)
+    extra = {} if attr == "normalCamera" else {"attr": attr}
+    info = resolver._find_connected_normal_info(shader, diagnostics=trace, translator=translator, **extra)
     if info and "<UDIM>" in str(info["path"]):
         info["default_color"] = _fallback_default_color(cmds, trace, str(info["path"]), translator)
     return info
@@ -1417,7 +1956,7 @@ _PBR_TEXTURE_KEYS = {socket: channel for channel, socket in _PBR_TEXTURE_SOCKETS
 def _legacy_pbr(cmds, resolver, shader, kind, trace, translator):
     standard = legacy_to_standard(kind, read_legacy_attrs(cmds, shader, kind))
     values = legacy_openpbr_values(standard)
-    params = openpbr_to_principled(values.__getitem__)
+    params = openpbr_to_principled(values.__getitem__, standard_coat=True)   # Arnold: MtoA standard_surface
     trace.update(shader=shader, limited=False, legacy_inputs={}, components=set())
     normal = _read_reduced_texture(cmds, resolver, translator, shader, "normalCamera", trace, normal=True)
     incoming = translator.incoming(shader)
@@ -2402,14 +2941,15 @@ def _read_surface_material(cmds, resolver, translator, shader: str, kind: str, w
     normal = None
     unsupported_warnings: dict = {}
     unsupported_defaults: dict = {}
+    mapping = None        # the Standard Surface / OpenPBR mapping, run once the textures are known
     if kind == "openPBRSurface":
-        params = openpbr_to_principled(get)
+        params, mapping = None, openpbr_to_principled
         textured, weight_attr, tints = OPENPBR_TEXTURED, "baseWeight", OPENPBR_TINTS
         constants = _OPENPBR_CONSTANTS
         unsupported_warnings = _OPENPBR_UNSUPPORTED_WARNINGS
         unsupported_defaults = _OPENPBR_UNSUPPORTED_DEFAULTS
     elif kind in ("standardSurface", "aiStandardSurface"):
-        params = standard_to_principled(get)
+        params, mapping = None, standard_to_principled
         textured, weight_attr, tints = STANDARD_TEXTURED, "base", STANDARD_TINTS
         constants = _STANDARD_CONSTANTS
         unsupported_warnings = _STANDARD_UNSUPPORTED_WARNINGS
@@ -2459,12 +2999,46 @@ def _read_surface_material(cmds, resolver, translator, shader: str, kind: str, w
             continue
         if kind in ("standardSurface", "aiStandardSurface", "aiStandard") and socket == "diffuse_roughness":
             tex = replace(tex, scalar_operations=tex.scalar_operations + ("negate",))
+        if kind in ("standardSurface", "aiStandardSurface") and socket == "subsurface_scale":
+            # The constant mapping folds Arnold's radius into Cycles' in standard_to_principled.
+            factor = subsurface_method(_optional(get, "subsurfaceType", 1))[1]
+            tex = replace(tex, scalar_operations=tex.scalar_operations + (f"scale:{factor!r}",))
+        if kind in ("standardSurface", "aiStandardSurface"):
+            # The constant mapping folds the sheen calibration into the sockets (standard_to_principled).
+            if socket == "sheen_weight":
+                tex = replace(tex, scalar_operations=tex.scalar_operations + (f"scale:{SHEEN_GAIN!r}",))
+            elif socket == "sheen_roughness":
+                tex = replace(tex, scalar_operations=tex.scalar_operations
+                              + ("poly:" + ",".join(repr(float(v)) for v in SHEEN_ROUGHNESS_POLY),))
         textures[socket] = tex
-        if socket == "base_color":
-            chain = _base_chain(get, weight_attr, tints)
+    if mapping is not None:
+        # The derived values (coat darkening, colour power, rough coat, specular level under the coat, sheen colour
+        # factor) are built per pixel where a texture feeds one of their inputs: the mapping needs to know which.
+        # A textured IOR is not one of them (Moldavite does not build the IOR-dependent terms per pixel): the
+        # derived constants use the attribute default, with a warning.
+        standin = _textured_iors(cmds, shader, kind, textures, incoming, params_get=get, warnings=warnings,
+                                 translator=translator)
+        params = mapping(_with_defaults(get, standin), textured=frozenset(textures))
+        if "specular_ior_level" in textures and kind == "openPBRSurface":
+            # specularWeight texture: 0.5 * weight, times the coat's factor where the coat weight is constant
+            texture = textures["specular_ior_level"]
+            gain = 0.5 * float(params.pop("_specular_scale", 1.0))
+            textures["specular_ior_level"] = replace(
+                texture, scalar_operations=texture.scalar_operations + (f"scale:{gain!r}",)) \
+                if isinstance(texture, TextureInput) else texture
+        if "roughness" in textures and params.get("_coat_roughen") and isinstance(textures["roughness"], TextureInput):
+            tex = textures["roughness"]
+            textures["roughness"] = replace(
+                tex, scalar_operations=tex.scalar_operations + (f"roughen:{params['_coat_roughen']!r}",))
+    if textured and ("base_color" in textures or params.get("_darken_px") or params.get("_coat_power_px")):
+        chain = _base_chain(get, weight_attr, tints, params)
     normal_trace = {}
+    coat_normal, coat_trace = None, {}
+    coat_attr = _COAT_NORMAL_ATTRIBUTE.get(kind)
     if textured:
         normal = _normal_info(cmds, resolver, shader, normal_trace, translator)
+        if coat_attr and cmds.attributeQuery(coat_attr, node=shader, exists=True):
+            coat_normal = _normal_info(cmds, resolver, shader, coat_trace, translator, attr=coat_attr)
     if unsupported_warnings:
         for attr in _changed_settings(cmds, shader, unsupported_defaults, incoming, translator=translator):
             bare = attr.split(" <- ", 1)[0].split(".", 1)[1]
@@ -2502,19 +3076,41 @@ def _read_surface_material(cmds, resolver, translator, shader: str, kind: str, w
                 fallback = _VALUE_FALLBACK
             _warn(cmds, warnings, plug, source, f"the resolver reads the parent plug only. {fallback}",
                   translator=translator)
+        elif attr == coat_attr:
+            if coat_normal and coat_normal.get("path"):
+                _normal_warnings(translator, warnings, plug, source, coat_normal, coat_trace)
+            else:
+                _warn(cmds, warnings, plug, source, "Cycles uses the default coat normal", translator=translator)
         elif attr in _COAT_NORMALS or parent in _COAT_NORMALS:
             _warn(cmds, warnings, plug, source, "Cycles uses the default coat normal", translator=translator)
         else:
             _warn(cmds, warnings, plug, source, "the Cycles shader has no input for this connection",
                   translator=translator)
+    if kind in ("openPBRSurface", "standardSurface", "aiStandardSurface") and "_subsurface_color" not in params \
+            and ("subsurface_weight" in textures or SSS_COLOR in textures):
+        # A subsurface weight or colour texture on a shader whose constant weight is 0.
+        params["_subsurface_color"] = coat_subsurface_color(params, _optional(get, "subsurfaceColor", (1.0, 1.0, 1.0)))
+        params["_subsurface_curve"] = (OPENPBR_SSS[2] if kind == "openPBRSurface"
+                                       else subsurface_method(_optional(get, "subsurfaceType", 1))[2])
+    if kind in ("openPBRSurface", "standardSurface", "aiStandardSurface") and "transmission_weight" in textures \
+            and "_trans_color" not in params:
+        # A transmission weight texture on a shader whose constant weight is 0.
+        finish_transmission({"transmission_weight": 1.0}, get, "transmissionColor", into=params)
     material = CyclesMaterial(params=params, textures=textures, base_chain=chain, warnings=warnings)
     if normal and normal.get("path"):
         material.normal_map = normal.get("native") or TextureInput(
             path=str(normal["path"]), colorspace=DATA, repeat=tuple(normal.get("repeat", (1.0, 1.0))),
             offset=tuple(normal.get("offset", (0.0, 0.0))),
             default_color=normal.get("default_color", graph.FILE_DEFAULT_COLOR))
-        # Clamp the normal strength to [0, 2]. Bump heights arrive as converted normal maps.
-        material.normal_strength = min(2.0, max(0.0, float(normal.get("strength", 1.0))))
+        # Above 1 the authoring applies Arnold's blend with the unperturbed normal (procedural.strength_affine).
+        # Bump heights that Moldavite cannot translate natively arrive as converted normal maps (_height_to_normal).
+        material.normal_strength = max(0.0, float(normal.get("strength", 1.0)))
+    if coat_normal and coat_normal.get("path") and material.coat_normal_map is None:
+        material.coat_normal_map = coat_normal.get("native") or TextureInput(
+            path=str(coat_normal["path"]), colorspace=DATA, repeat=tuple(coat_normal.get("repeat", (1.0, 1.0))),
+            offset=tuple(coat_normal.get("offset", (0.0, 0.0))),
+            default_color=coat_normal.get("default_color", graph.FILE_DEFAULT_COLOR))
+        material.coat_normal_strength = max(0.0, float(coat_normal.get("strength", 1.0)))
     return material
 
 
@@ -3105,6 +3701,30 @@ def legacy_udim_tiles(material):
     return [(path, _udim_tiles(path)) for path in sorted(paths)]
 
 
+def _is_signal(value) -> bool:
+    """A (node, output) pair, as opposed to a float."""
+    return isinstance(value, tuple) and len(value) == 2 and not isinstance(value[0], (int, float))
+
+
+def _power(a: float, b: float) -> float:
+    return 0.0 if a < 0.0 and b != int(b) else math.pow(a, b)
+
+
+# What a cycles:math node computes, for _Network.calc to fold arithmetic on constants.
+_FOLD = {
+    "add": lambda a, b: a + b,
+    "subtract": lambda a, b: a - b,
+    "multiply": lambda a, b: a * b,
+    "divide": lambda a, b: a / b if b else 0.0,
+    "multiply_add": lambda a, b, c: a * b + c,
+    "power": _power,
+    "sqrt": lambda a: math.sqrt(a) if a > 0.0 else 0.0,
+    "minimum": min,
+    "maximum": max,
+    "greater_than": lambda a, b: 1.0 if a > b else 0.0,
+}
+
+
 class _Network:
     """Authors Cycles shader nodes under one material prim."""
 
@@ -3302,7 +3922,202 @@ class _Network:
                 self.connect(negate, "value1", source, output)
                 self.set(negate, "value2", -1.0)
                 source, output = negate, "value"
+            elif operation.startswith("sss_albedo:") and rgb:
+                a, b, d = (float(v) for v in operation[len("sss_albedo:"):].split(","))
+                split = self.node(f"SssSplit_{tag}", "cycles:separate_color")
+                self.connect(split, "color", source, output)
+                join = self.node(f"SssJoin_{tag}", "cycles:combine_color")
+                for channel in "rgb":
+                    # c * (a + c * (b + c * d)), Horner form: two multiply-adds and a clamped multiply.
+                    inner = self.node(f"SssInner{channel}_{tag}", "cycles:math")
+                    self.set(inner, "math_type", "multiply_add")
+                    self.connect(inner, "value1", split, channel)
+                    self.set(inner, "value2", d)
+                    self.set(inner, "value3", b)
+                    outer = self.node(f"SssOuter{channel}_{tag}", "cycles:math")
+                    self.set(outer, "math_type", "multiply_add")
+                    self.connect(outer, "value1", split, channel)
+                    self.connect(outer, "value2", inner, "value")
+                    self.set(outer, "value3", a)
+                    albedo = self.node(f"SssAlbedo{channel}_{tag}", "cycles:math")
+                    self.set(albedo, "math_type", "multiply")
+                    self.set(albedo, "use_clamp", True)
+                    self.connect(albedo, "value1", split, channel)
+                    self.connect(albedo, "value2", outer, "value")
+                    self.connect(join, channel, albedo, "value")
+                source, output = join, "color"
+            elif operation.startswith("scale:"):
+                scale = self.node(f"Scale_{tag}", "cycles:math")
+                self.set(scale, "math_type", "multiply")
+                self.connect(scale, "value1", source, output)
+                self.set(scale, "value2", float(operation[6:]))
+                source, output = scale, "value"
+            elif operation.startswith("poly:"):
+                # clamp(x, 0, 1), then a x^3 + b x^2 + c x + d (Horner), see sheen_roughness_curve
+                a, b, c, d = (float(v) for v in operation[len("poly:"):].split(","))
+                x = self.math(f"PolyX_{tag}", "add", (source, output), 0.0, clamp=True)
+                t = self.math(f"PolyA_{tag}", "multiply_add", x, a, b)
+                t = self.math(f"PolyB_{tag}", "multiply_add", t, x, c)
+                t = self.math(f"PolyC_{tag}", "multiply_add", t, x, d)
+                source, output = self.math(f"Poly_{tag}", "add", t, 0.0, clamp=True)
+            elif operation.startswith("roughen:"):
+                # sqrt(x^2 * (1 - w) + w), see coat_roughened
+                weight = float(operation[len("roughen:"):])
+                squared = self.math(f"RoughenSq_{tag}", "multiply", (source, output), (source, output))
+                mixed = self.math(f"RoughenMix_{tag}", "multiply_add", squared, 1.0 - weight, weight)
+                source, output = self.math(f"Roughen_{tag}", "sqrt", mixed)
+            elif operation.startswith("pow:") and rgb:
+                source, output = self.color_power(tag, source, output, float(operation[len("pow:"):]))
+            elif operation.startswith("darken:") and rgb:
+                ior, strength = (float(v) for v in operation[len("darken:"):].split(","))
+                source, output = self.darken(tag, source, output, ior, strength)
         return source, output
+
+    def math(self, name, math_type, *args, clamp=False):
+        """A cycles:math node; each argument is a float or a (node, output) pair. Returns (node, "value")."""
+        node = self.node(name, "cycles:math")
+        self.set(node, "math_type", math_type)
+        if clamp:
+            self.set(node, "use_clamp", True)
+        for index, arg in enumerate(args, 1):
+            if isinstance(arg, tuple) and len(arg) == 2 and not isinstance(arg[0], (int, float)):
+                self.connect(node, f"value{index}", *arg)
+            else:
+                self.set(node, f"value{index}", float(arg))
+        return node, "value"
+
+    def per_channel(self, tag, source, output, build):
+        """Split a colour, build (node, output) per channel with build(channel, (split, channel)), join."""
+        split = self.node(f"Split_{tag}", "cycles:separate_color")
+        self.connect(split, "color", source, output)
+        join = self.node(f"Join_{tag}", "cycles:combine_color")
+        for channel in "rgb":
+            self.connect(join, channel, *build(channel, (split, channel)))
+        return join, "color"
+
+    def color_power(self, tag, source, output, exponent):
+        """colour ^ exponent per channel; the exponent is a float or a (node, output) pair."""
+        return self.per_channel(
+            f"Pow_{tag}", source, output,
+            lambda channel, channel_source: self.math(f"Pow{channel}_{tag}", "power", channel_source, exponent))
+
+    def darken(self, tag, source, output, ior, strength):
+        """OpenPBR coat darkening of a base colour: x * (1 - s + s * (1 - Ki) / (1 - Ki * x)) per channel
+        (coat_darkened). The strength is a float or a (node, output) pair (coat_darkening_strength per pixel)."""
+        ki = coat_internal_reflectance(ior)
+        per_pixel = _is_signal(strength)
+
+        def build(channel, channel_source):
+            x = self.math(f"DarkenX{channel}_{tag}", "minimum", channel_source, 1.0)
+            denominator = self.math(f"DarkenD{channel}_{tag}", "multiply_add", x, -ki, 1.0)
+            gain = self.math(f"DarkenF{channel}_{tag}", "divide", 1.0 - ki, denominator)
+            if per_pixel:
+                # 1 - s + s * gain = 1 + s * (gain - 1)
+                excess = self.math(f"DarkenE{channel}_{tag}", "subtract", gain, 1.0)
+                factor = self.math(f"DarkenG{channel}_{tag}", "multiply_add", excess, strength, 1.0)
+            else:
+                factor = self.math(f"DarkenG{channel}_{tag}", "multiply_add", gain, strength, 1.0 - strength)
+            return self.math(f"Darken{channel}_{tag}", "multiply", channel_source, factor)
+
+        return self.per_channel(f"Darken_{tag}", source, output, build)
+
+    # -- Per-pixel versions of the constant mappings (a value is a float or a (node, output) pair; arithmetic on
+    # floats alone is folded, so a mapping with one textured input authors only the nodes that input needs).
+
+    def calc(self, name, math_type, *args, clamp=False):
+        """A cycles:math node, or its value when every argument is a float."""
+        if any(_is_signal(arg) for arg in args):
+            return self.math(name, math_type, *args, clamp=clamp)
+        result = _FOLD[math_type](*(float(arg) for arg in args))
+        return min(1.0, max(0.0, result)) if clamp else result
+
+    def clamp01(self, name, x):
+        return self.calc(name, "add", x, 0.0, clamp=True)
+
+    def coat_darkening_strength(self, tag, w, d, m):
+        """coat_darkening_strength(): d * w^2 * (1 - m), each clamped to 0-1."""
+        w, d, m = (self.clamp01(f"Dark{n}_{tag}", v) for n, v in (("W", w), ("D", d), ("M", m)))
+        square = self.calc(f"DarkW2_{tag}", "multiply", w, w)
+        kept = self.calc(f"DarkKeep_{tag}", "subtract", 1.0, m)
+        return self.calc(f"DarkS_{tag}", "multiply", self.calc(f"DarkWK_{tag}", "multiply", square, kept), d)
+
+    def coat_power(self, tag, w, affect):
+        """Standard Surface coat_affect_color exponent: 1 + coat * affect (the coat clamped to 0-1, the affect >= 0)."""
+        return self.calc(f"CoatPower_{tag}", "multiply_add", self.clamp01(f"CoatPowerW_{tag}", w),
+                         self.calc(f"CoatPowerA_{tag}", "maximum", affect, 0.0), 1.0)
+
+    def coat_specular_factor(self, tag, w, ratio):
+        """coat_specular_scale(): 1 - w^0.8 + w^0.8 * F0rel / F0, ratio = F0rel / F0 (coat_specular_scale at weight 1)."""
+        wp = self.calc(f"CoatSpecW_{tag}", "power", self.clamp01(f"CoatSpecC_{tag}", w), 0.8)
+        return self.calc(f"CoatSpec_{tag}", "multiply_add", wp, ratio - 1.0, 1.0)
+
+    def coat_roughen_weight(self, tag, w, affect, coat_roughness):
+        """Standard Surface coat_affect_roughness weight: coat * affect * coat_roughness^2, each clamped to 0-1."""
+        w, a, c = (self.clamp01(f"Rough{n}_{tag}", v) for n, v in (("W", w), ("A", affect), ("C", coat_roughness)))
+        wa = self.calc(f"RoughWA_{tag}", "multiply", w, a)
+        return self.calc(f"RoughWeight_{tag}", "multiply", wa, self.calc(f"RoughC2_{tag}", "multiply", c, c))
+
+    def coat_roughened(self, tag, roughness, weight):
+        """coat_roughened(): sqrt(r^2 + (1 - r^2) * weight), the roughness clamped to 0-1."""
+        r = self.clamp01(f"RoughenR_{tag}", roughness)
+        squared = self.calc(f"RoughenSq_{tag}", "multiply", r, r)
+        kept = self.calc(f"RoughenKeep_{tag}", "subtract", 1.0, weight)
+        return self.calc(f"Roughen_{tag}", "sqrt", self.calc(f"RoughenMix_{tag}", "multiply_add", squared, kept, weight))
+
+    def max_channel(self, tag, color):
+        """The largest channel of a colour signal."""
+        split = self.node(f"MaxSplit_{tag}", "cycles:separate_color")
+        self.connect(split, "color", *color)
+        top = self.math(f"MaxRG_{tag}", "maximum", (split, "r"), (split, "g"))
+        return self.math(f"Max_{tag}", "maximum", top, (split, "b"))
+
+    def sheen_base_gain(self, tag, weight, roughness, top):
+        """sheen_base_gain() per pixel: (1 - e) / (1 - top * e), e = min(0.95, w * E(r)), E the mean sheen albedo
+        (SHEEN_ALBEDO_POLY at the roughness clamped to 0.3-1), the result limited to 0.2-2. top is the largest
+        channel of the sheen colour. 1 without a sheen colour (top 0) and for a white one (see sheen_base_gain)."""
+        if not _is_signal(top) and (top <= 1e-6 or abs(top - 1.0) <= 1e-4):
+            return 1.0
+        r = self.calc(f"SheenR_{tag}", "maximum", self.calc(f"SheenRHi_{tag}", "minimum", roughness, 1.0), 0.3)
+        a, b, c, d = SHEEN_ALBEDO_POLY
+        e = self.calc(f"SheenE1_{tag}", "multiply_add", r, a, b)
+        e = self.calc(f"SheenE2_{tag}", "multiply_add", e, r, c)
+        e = self.calc(f"SheenE3_{tag}", "multiply_add", e, r, d)
+        albedo = self.calc(f"SheenAlbedo_{tag}", "maximum", e, 0.0)
+        w = self.calc(f"SheenW_{tag}", "maximum", weight, 0.0)
+        e = self.calc(f"SheenE_{tag}", "minimum", self.calc(f"SheenWE_{tag}", "multiply", w, albedo), 0.95)
+        kept = self.calc(f"SheenKept_{tag}", "subtract", 1.0, e)
+        taken = self.calc(f"SheenTaken_{tag}", "maximum",
+                          self.calc(f"SheenTE_{tag}", "subtract", 1.0, self.calc(f"SheenTopE_{tag}", "multiply", top, e)),
+                          0.05)
+        gain = self.calc(f"SheenRatio_{tag}", "divide", kept, taken)
+        gain = self.calc(f"SheenGain_{tag}", "minimum", self.calc(f"SheenGainLo_{tag}", "maximum", gain, 0.2), 2.0)
+        if not _is_signal(top):
+            return gain
+        present = self.calc(f"SheenOn_{tag}", "greater_than", top, 1e-6)        # a black sheen colour: no gain
+        excess = self.calc(f"SheenExcess_{tag}", "subtract", gain, 1.0)
+        return self.calc(f"SheenBaseGain_{tag}", "multiply_add", excess, present, 1.0)
+
+    def coat_tint(self, tag, color, ior, angle):
+        """Cycles coat_tint input that makes the coat tint the lower layers like Arnold does.
+
+        Cycles absorbs tint ^ (1 / cos(theta_t)), theta_t the refraction angle in the coat at the view angle
+        (svm/closure.h). Arnold's exponent is 1 + angle * (1 / cos(theta_t) - 1), see COAT_TINT_ANGLE. The
+        authored tint is colour ^ (angle + (1 - angle) * cos(theta_t)), which Cycles' own exponent turns into
+        the wanted one at every angle. color is a float triple or a (node, output) pair."""
+        ior = max(float(ior), 1.0)
+        facing = self.node(f"CoatLayerWeight_{tag}", "cycles:layer_weight")
+        self.set(facing, "blend", 0.5)                                        # facing = 1 - |cos(theta)|
+        cos = self.math(f"CoatCos_{tag}", "subtract", 1.0, (facing, "facing"))
+        inside = self.math(f"CoatInside_{tag}", "multiply_add", cos, cos, ior * ior - 1.0)   # IOR^2 - sin^2
+        cos_t = self.math(f"CoatCosT_{tag}", "sqrt", inside)                  # IOR * cos(theta_t)
+        exponent = self.math(f"CoatExponent_{tag}", "multiply_add", cos_t, (1.0 - angle) / ior, angle)
+        if isinstance(color, tuple) and len(color) == 3 and all(isinstance(v, (int, float)) for v in color):
+            join = self.node(f"CoatTint_{tag}", "cycles:combine_color")
+            for channel, value in zip("rgb", color):
+                self.connect(join, channel, *self.math(f"CoatPow{channel}_{tag}", "power", max(float(value), 0.0),
+                                                       exponent))
+            return join, "color"
+        return self.color_power(f"CoatTint_{tag}", *color, exponent)
 
 
 def _author_unlit_closure(net: _Network, material: CyclesMaterial, *, tag: str = "", top_level: bool = True):
@@ -3543,19 +4358,407 @@ def _author_hair(net: _Network, prim, material: CyclesMaterial):
     return terminal
 
 
+def _subsurface_lobes(material: CyclesMaterial):
+    """Split a material whose subsurface lobe has its own colour (standardSurface, openPBRSurface).
+
+    Cycles' Principled BSDF feeds one base colour to its diffuse and subsurface lobes; Arnold and
+    OpenPBR mix a diffuse lobe (base colour) and a subsurface lobe (subsurface colour) by the
+    subsurface weight. Returns None for a material without a separate subsurface colour, else
+    ("single", material) when the weight is 0 or 1, else ("mix", diffuse, subsurface): two materials
+    identical but for the weight, base colour and subsurface settings, mixed by the weight. Every
+    other lobe (specular, coat, sheen, metal, normals) is the same in both, so the mix is exact.
+    """
+    if "_subsurface_color" not in material.params and SSS_COLOR not in material.textures:
+        return None
+    weight_texture = material.textures.get("subsurface_weight")
+    weight = max(0.0, min(1.0, float(material.params.get("subsurface_weight", 0.0))))
+    params = {key: value for key, value in material.params.items()
+              if not key.startswith("_") or key in _LOBE_PARAMS}
+    textures = {key: value for key, value in material.textures.items()
+                if key not in (SSS_COLOR, "subsurface_weight")}
+    diffuse = replace(material, params={**params, "subsurface_weight": 0.0}, textures=dict(textures))
+    if weight_texture is None and weight <= 1e-6:
+        return "single", diffuse
+    sss_params = {**params, "subsurface_weight": 1.0}
+    sss_textures = dict(textures)
+    curve = tuple(material.params.get("_subsurface_curve", SSS_RW_CURVE))
+    sss_texture = material.textures.get(SSS_COLOR)
+    sss_chain = []
+    if material.params.get("_coat_power_px"):
+        sss_chain.append(("power_px",))       # the coat acts on the colour before the albedo curve, per pixel
+    if material.params.get("_darken_px"):
+        sss_chain.append(("darken_px",))
+    if sss_chain:
+        # Per-pixel coat: power, darkening and the albedo curve run on the colour (a texture, or the constant
+        # colour turned into a source) when the lobe is authored.
+        sss_chain.append(("scalar", "sss_albedo:" + ",".join(repr(float(v)) for v in curve)))
+        if sss_texture is not None:
+            sss_textures["base_color"] = sss_texture
+        else:
+            sss_textures.pop("base_color", None)
+            sss_params["base_color"] = tuple(float(c) for c in material.params["_subsurface_color"])
+    elif sss_texture is not None:
+        operations = ("sss_albedo:" + ",".join(repr(float(v)) for v in curve),)
+        darkening = material.params.get("_coat_darkening")
+        if darkening:
+            operations = ("darken:" + ",".join(repr(float(v)) for v in darkening),) + operations
+        power = float(material.params.get("_coat_color_power", 1.0))
+        if power != 1.0:
+            operations = (f"pow:{power!r}",) + operations   # the coat acts before the albedo curve
+        sss_textures["base_color"] = (replace(sss_texture, scalar_operations=sss_texture.scalar_operations
+                                              + operations)
+                                      if isinstance(sss_texture, TextureInput) else sss_texture)
+    else:
+        sss_textures.pop("base_color", None)
+        sss_params["base_color"] = sss_albedo(material.params["_subsurface_color"], curve)
+    sss = replace(material, params=sss_params, textures=sss_textures, base_chain=sss_chain)
+    if weight_texture is None and weight >= 1.0 - 1e-6:
+        return "single", sss
+    return "mix", diffuse, sss, weight_texture, weight
+
+
+def _transmission_lobes(material: CyclesMaterial):
+    """Split a Standard Surface / OpenPBR material with transmission into its opaque rest and its glass lobe.
+
+    Returns None for a material without transmission (or one of the old Arnold ``standard`` shader, which keeps its
+    single Principled BSDF), else ("single", glass) at weight 1, else ("mix", rest, glass, weight_texture,
+    weight): two materials mixed by the transmission weight. The rest is the material with transmission 0. The glass
+    lobe is transmission 1 with the glass colour (see transmission_glass_color) and none of the base lobes (no
+    subsurface, no sheen); specular, coat, metal, normals, emission and opacity are shared, so the mix is exact.
+    See the Transmission section."""
+    color = material.params.get("_trans_color")
+    if color is None:
+        return None
+    weight_texture = material.textures.get("transmission_weight")
+    weight = max(0.0, min(1.0, float(material.params.get("transmission_weight", 0.0))))
+    if weight_texture is None and weight <= TRANSMISSION_EPSILON:
+        return None
+    params = {key: value for key, value in material.params.items() if key != "_trans_color"}
+    textures = {key: value for key, value in material.textures.items() if key != "transmission_weight"}
+    thin = bool(material.params.get("thin_wall"))
+    glass_params = {key: value for key, value in params.items()
+                    if key not in ("_subsurface_color", "_subsurface_curve", "_sheen_base_gain", "_sheen_metal",
+                                   "_coat_darkening", "_coat_color_power", "_sheen_gain_px", "_darken_px",
+                                   "_coat_power_px", "_coat_darkening_d", "_coat_affect_color")}
+    glass_params.update(transmission_weight=1.0, base_color=transmission_glass_color(color, thin),
+                        subsurface_weight=0.0, sheen_weight=0.0)
+    glass_textures = {key: value for key, value in textures.items()
+                      if key not in ("base_color", SSS_COLOR, "subsurface_weight", "sheen_weight", "sheen_tint",
+                                     "sheen_roughness")}
+    glass = replace(material, params=glass_params, textures=glass_textures, base_chain=[])
+    glass.params["_trans_glass"] = tuple(float(c) for c in color)      # the pass-through colour, see _author_glass
+    if weight_texture is None and weight >= 1.0 - TRANSMISSION_EPSILON:
+        return "single", glass
+    rest = replace(material, params={**params, "transmission_weight": 0.0}, textures=textures)
+    return "mix", rest, glass, weight_texture, weight
+
+
+def _author_glass(net: _Network, glass: CyclesMaterial, *, tag: str = ""):
+    """The glass lobe of a transmissive material: a Principled BSDF for camera and glossy rays, a Transparent BSDF
+    of the transmission colour for shadow rays and rays that already have a diffuse bounce (Arnold's
+    caustic-free glass, see the Transmission section). Returns ``(node, internal_out, terminal_out)``."""
+    suffix = f"_{tag}" if tag else ""
+    front, front_out, _ = _author_one_principled(net, glass, tag=f"{tag}_glass" if tag else "glass")
+    # Back wall (a ray inside the glass): the same Principled with roughness 0. A delta lobe is not light-sampled,
+    # so the inner surface adds no through-the-wall light of a rough lobe (a sphere under a distant light read 1.5x).
+    smooth = replace(glass, params={**{k: v for k, v in glass.params.items() if k != "_coat_roughen_px"},
+                                    "roughness": 0.0},
+                     textures={key: value for key, value in glass.textures.items() if key != "roughness"})
+    back, back_out, _ = _author_one_principled(net, smooth, tag=f"{tag}_glass_back" if tag else "glass_back")
+    # A camera ray that meets a back face sees the outside of an open or thin-walled surface (a leaf, a sheet of
+    # paper or a window pane seen from behind), not the inside of a solid: it keeps the front Principled.
+    path = net.node(f"GlassLightPath{suffix}", "cycles:light_path")
+    geometry = net.node(f"GlassGeometry{suffix}", "cycles:geometry")
+    not_camera = net.math(f"GlassNotCamera{suffix}", "subtract", 1.0, (path, "is_camera_ray"))
+    inside = net.math(f"GlassInside{suffix}", "multiply", (geometry, "backfacing"), not_camera)
+    sides = net.node(f"GlassSides{suffix}", "cycles:mix_closure")
+    net.connect(sides, "fac", *inside)
+    net.connect(sides, "closure1", front, front_out)
+    net.connect(sides, "closure2", back, back_out)
+    principled, principled_out = sides, "closure"
+    color = tuple(float(c) for c in glass.params["_trans_glass"])
+    diffuse = net.math(f"GlassDiffuse{suffix}", "greater_than", (path, "diffuse_depth"), 0.5)
+    switch = net.math(f"GlassSwitch{suffix}", "maximum", (path, "is_shadow_ray"), diffuse)
+    transparent = net.node(f"GlassTransparent{suffix}", "cycles:transparent_bsdf")
+    # colour * (1 - a (A x + B x^2)), x = 1 - cos(theta): the Fresnel-like loss of Arnold's shadow rays
+    scale = transmission_loss_scale(glass.params.get("ior", 1.5))
+    facing = net.node(f"GlassLayerWeight{suffix}", "cycles:layer_weight")
+    net.set(facing, "blend", 0.5)                                         # facing = 1 - |cos(theta)|
+    x = (facing, "facing")
+    inner = net.math(f"GlassLossInner{suffix}", "multiply_add", x, scale * TRANSMISSION_LOSS[1],
+                     scale * TRANSMISSION_LOSS[0])
+    loss = net.math(f"GlassLoss{suffix}", "multiply", inner, x)
+    keep = net.math(f"GlassKeep{suffix}", "subtract", 1.0, loss, clamp=True)
+    join = net.node(f"GlassPassColor{suffix}", "cycles:combine_color")
+    for channel, value in zip("rgb", color):
+        net.connect(join, channel, *net.math(f"GlassPass{channel}{suffix}", "multiply", keep, float(value)))
+    net.connect(transparent, "color", join, "color")
+    mix = net.node(f"GlassMix{suffix}", "cycles:mix_closure")
+    net.connect(mix, "fac", *switch)
+    net.connect(mix, "closure1", principled, principled_out)
+    net.connect(mix, "closure2", transparent, "BSDF")
+    return mix, "closure", "Closure"
+
+
 def _author_principled_closure(net: _Network, material: CyclesMaterial, *, tag: str = ""):
-    """Author a Cycles Principled BSDF closure; returns ``(node, internal_out, terminal_out)``."""
+    """Author a Cycles Principled BSDF closure: the glass and the opaque rest mixed by the transmission weight
+    when the material has transmission, the rest being two mixed by the subsurface weight when the diffuse and
+    subsurface lobes have different colours; returns ``(node, internal_out, terminal_out)``."""
+    split = _transmission_lobes(material)
+    if split is None:
+        return _author_opaque_closure(net, material, tag=tag)
+    if split[0] == "single":
+        return _author_glass(net, split[1], tag=tag)
+    _, rest, glass, weight_texture, weight = split
+    suffix = f"_{tag}" if tag else ""
+    rest_node, rest_out, _ = _author_opaque_closure(net, rest, tag=f"{tag}_opaque" if tag else "opaque")
+    glass_node, glass_out, _ = _author_glass(net, glass, tag=tag)
+    mix = net.node(f"TransmissionMix{suffix}", "cycles:mix_closure")
+    if weight_texture is not None:
+        src, output = net.socket_texture(f"transmission_weight{suffix}", weight_texture, color=False)
+        net.connect(mix, "fac", src, output)
+    else:
+        net.set(mix, "fac", weight)
+    net.connect(mix, "closure1", rest_node, rest_out)
+    net.connect(mix, "closure2", glass_node, glass_out)
+    return mix, "closure", "Closure"
+
+
+def _author_opaque_closure(net: _Network, material: CyclesMaterial, *, tag: str = ""):
+    """Author the Principled BSDF of a material without transmission (two mixed by the subsurface weight when the
+    diffuse and subsurface lobes have different colours)."""
+    lobes = _subsurface_lobes(material)
+    if lobes is None:
+        return _author_one_principled(net, material, tag=tag)
+    if lobes[0] == "single":
+        author = _author_subsurface_lobe if lobes[1].params.get("subsurface_weight") else _author_one_principled
+        return author(net, lobes[1], tag=tag)
+    _, diffuse, sss, weight_texture, weight = lobes
+    suffix = f"_{tag}" if tag else ""
+    one, one_out, _ = _author_one_principled(net, diffuse, tag=f"{tag}_diffuse" if tag else "diffuse")
+    two, two_out, _ = _author_subsurface_lobe(net, sss, tag=f"{tag}_subsurface" if tag else "subsurface")
+    mix = net.node(f"SubsurfaceMix{suffix}", "cycles:mix_closure")
+    if weight_texture is not None:
+        src, output = net.socket_texture(f"subsurface_weight{suffix}", weight_texture, color=False)
+        net.connect(mix, "fac", src, output)
+    else:
+        net.set(mix, "fac", weight)
+    net.connect(mix, "closure1", one, one_out)
+    net.connect(mix, "closure2", two, two_out)
+    return mix, "closure", "Closure"
+
+
+def _subsurface_ignores_normal(material: CyclesMaterial) -> bool:
+    """True for a bumped subsurface lobe that _author_subsurface_lobe can split from its bumped specular: an uncoated,
+    unsheened, non-metal dielectric with a constant, white specular and no thin film.
+
+    kick: the subsurface lobe of standard_surface / openpbr takes no bump or normal map at all (the bump contrast of a
+    subsurface 1, specular 0 sphere is 0.0000 under a distant light and a dome, on a polymesh; the specular on top
+    shows it); Cycles' random walk reads the shading normal (0.5x the diffuse contrast), which made skin pores 1.8x
+    (distant light) to 3.3x (dome) too contrasty."""
+    if material.normal_map is None or not float(material.params.get("subsurface_weight", 0.0)):
+        return False
+    params = material.params
+    # A roughness texture is shared by both closures; a textured specular level, tint or IOR is not split.
+    blocked = ("coat_weight", "sheen_weight", "metallic", "specular_ior_level", "specular_tint", "ior",
+               "transmission_weight", "anisotropic", "thin_film_thickness")
+    if any(name in material.textures for name in blocked) or material.coat_normal_map is not None:
+        return False
+    tint = tuple(float(c) for c in params.get("specular_tint", (1.0, 1.0, 1.0)))
+    return (float(params.get("coat_weight", 0.0)) <= 1e-6 and float(params.get("sheen_weight", 0.0)) <= 1e-6
+            and float(params.get("metallic", 0.0)) <= 1e-6 and float(params.get("transmission_weight", 0.0)) <= 1e-6
+            and float(params.get("anisotropic", 0.0) or 0.0) <= 1e-6
+            and float(params.get("thin_film_thickness", 0.0) or 0.0) <= 1e-6
+            and all(abs(c - 1.0) <= 1e-6 for c in tint))
+
+
+def _author_subsurface_lobe(net: _Network, sss: CyclesMaterial, *, tag: str = ""):
+    """The subsurface lobe: one Principled BSDF, or, when Arnold shades it without the bump (see
+    _subsurface_ignores_normal), the subsurface on the unperturbed normal and the normal-incidence part of the specular
+    on the bumped one.
+
+    Cycles' Principled specular is a generalized Schlick Fresnel F = mix(f0 * tint, f90 = white, s), s the real
+    dielectric curve rescaled to 0 at normal incidence (kernel/closure/bsdf_util.h). A black tint keeps
+    F = s: the rise towards grazing, unbumped, which still darkens the base by its albedo at the viewing angle
+    (kernel/svm/closure.h). A Glossy BSDF of colour f0 (multi-GGX, same roughness) on the bumped normal adds the rest:
+    f0 + s (1 - f0) ~ F at every angle, with the bump on the normal-incidence part (where highlights show pores). The
+    darkening of that part, f0 times the Glossy's albedo (~1 for multi-GGX), is the constant base gain 1 - f0. The
+    random walk keeps its entry IOR (a Principled with no specular level would set it to 1.01). Opacity applies once
+    to the sum, emission is the Principled's only."""
+    if not _subsurface_ignores_normal(sss):
+        return _author_one_principled(net, sss, tag=tag)
+    suffix = f"_{tag}" if tag else ""
+    ior = float(sss.params.get("ior", 1.5))
+    f0 = ((ior - 1.0) / (ior + 1.0)) ** 2 * 2.0 * float(sss.params.get("specular_ior_level", 0.5))
+    gain = max(0.0, 1.0 - f0)
+    flat_params = {**sss.params, "specular_tint": (0.0, 0.0, 0.0), "alpha": 1.0}
+    flat_chain = list(sss.base_chain)
+    if "base_color" in sss.textures:
+        flat_chain.append(("multiply", (gain, gain, gain)))
+    else:
+        flat_params["base_color"] = tuple(float(c) * gain for c in sss.params["base_color"])
+    alpha = float(sss.params.get("alpha", 1.0))
+    alpha_texture = sss.textures.get("alpha")
+    flat_textures = {key: value for key, value in sss.textures.items() if key != "alpha"}
+    flat = replace(sss, normal_map=None, coat_normal_map=None, params=flat_params, textures=flat_textures,
+                   base_chain=flat_chain)
+    base, base_out, _ = _author_one_principled(net, flat, tag=f"{tag}_flat" if tag else "flat")
+    glossy = net.node(f"SubsurfaceGlossy{suffix}", "cycles:glossy_bsdf")
+    net.set(glossy, "distribution", "multi_ggx")
+    net.set(glossy, "color", (f0, f0, f0))
+    if "roughness" in sss.textures:
+        net.connect(glossy, "roughness", *net.socket_texture(f"roughness_glossy{suffix}", sss.textures["roughness"],
+                                                             color=False))
+    else:
+        net.set(glossy, "roughness", float(sss.params.get("roughness", 0.5)))
+    net.connect(glossy, "normal", *_author_normal(net, sss.normal_map, sss.normal_strength, "normal_glossy",
+                                                  "NormalMapGlossy", suffix))
+    add = net.node(f"SubsurfaceGlossyAdd{suffix}", "cycles:add_closure")
+    net.connect(add, "closure1", base, base_out)
+    net.connect(add, "closure2", glossy, "BSDF")
+    if alpha_texture is None and alpha >= 1.0 - 1e-6:
+        return add, "closure", "Closure"
+    # Principled's alpha is this mix: a transparent BSDF at 1 - alpha, the surface at alpha.
+    transparent = net.node(f"SubsurfaceTransparent{suffix}", "cycles:transparent_bsdf")
+    opacity = net.node(f"SubsurfaceOpacity{suffix}", "cycles:mix_closure")
+    if alpha_texture is not None:
+        net.connect(opacity, "fac", *net.socket_texture(f"alpha{suffix}", alpha_texture, color=False))
+    else:
+        net.set(opacity, "fac", max(0.0, min(1.0, alpha)))
+    net.connect(opacity, "closure1", transparent, "BSDF")
+    net.connect(opacity, "closure2", add, "closure")
+    return opacity, "closure", "Closure"
+
+
+def _coat_tint_angle(material: CyclesMaterial):
+    """COAT_TINT_ANGLE of a Standard Surface / OpenPBR material whose coat colour needs the Arnold exponent
+    (a coat with a non-white colour or a colour texture), else None."""
+    angle = material.params.get("_coat_tint_angle")
+    if angle is None:
+        return None
+    if "coat_weight" not in material.textures and float(material.params.get("coat_weight", 0.0)) <= 1e-6:
+        return None
+    if "coat_tint" in material.textures:
+        return angle
+    tint = material.params.get("coat_tint", WHITE)
+    return angle if any(abs(float(c) - 1.0) > 1e-6 for c in tint) else None
+
+
+def _author_normal(net: _Network, texture: TextureInput, strength: float, image_name: str, map_name: str, suffix: str):
+    """The normal output of an image or native normal graph; an image goes through a tangent-space normal map.
+    A strength above 1 follows Arnold's blend with the unperturbed normal (procedural.strength_affine): Cycles'
+    node scales x and y only past 1, a weaker tilt."""
+    src, output = net.image(f"{image_name}{suffix}", texture)
+    if texture.signal and texture.signal.kind == "vector":
+        return src, output
+    strength = float(strength)
+    if strength > 1.0:
+        scale, offset = procedural.strength_affine(strength)
+        encode = net.node(f"{map_name}Strength{suffix}", "cycles:vector_math")
+        net.set(encode, "math_type", "multiply_add")
+        net.connect(encode, "vector1", src, output)
+        net.set(encode, "vector2", tuple(scale))
+        net.set(encode, "vector3", tuple(offset))
+        src, output = encode, "vector"
+        strength = 1.0
+    normal = net.node(f"{map_name}{suffix}", "cycles:normal_map")
+    net.set(normal, "space", "tangent")
+    net.set(normal, "strength", strength)
+    net.connect(normal, "color", src, output)
+    return normal, "normal"
+
+
+def _author_one_principled(net: _Network, material: CyclesMaterial, *, tag: str = ""):
+    """Author one Cycles Principled BSDF closure; returns ``(node, internal_out, terminal_out)``.
+
+    A derived mapping that the constant mapping folds into the sockets (coat darkening and colour power of the base
+    colour, the rough coat's roughness, the specular level under an OpenPBR coat, the sheen colour factor) is built
+    here per pixel when one of its inputs is a texture: the material carries the marker (``_coat_specular_px``,
+    ``_coat_roughen_px``, ``_sheen_gain_px``, or the ``power_px`` / ``darken_px`` steps of the base chain) and the
+    inputs are the material's textures and constants. Without a texture among the inputs none of this is authored."""
     suffix = f"_{tag}" if tag else ""
     principled = net.node(f"CyclesPrincipled{suffix}", "cycles:principled_bsdf")
-    for name, value in material.params.items():
-        if name in material.textures:
-            continue
-        net.set(principled, name, int(value) if name == "thin_wall" else value)
-    for socket, tex in material.textures.items():
-        src, output = net.socket_texture(f"{socket}{suffix}", tex, color=socket in COLOR_SOCKETS)
-        if socket == "base_color":
-            for step, op in enumerate(material.base_chain):
-                mix = net.node(f"Base_{step}{suffix}", "cycles:mix_color")
+    params, textures = material.params, material.textures
+    tint_angle = _coat_tint_angle(material)
+    base_gain = float(params.get("_sheen_base_gain", 1.0))
+    # Standard Surface sheen fades with metalness (a constant is folded into the weight here).
+    sheen_metal = bool(params.get("_sheen_metal"))
+    metal_const = max(0.0, min(1.0, float(params.get("metallic", 0.0)))) if "metallic" not in textures else 0.0
+    rough_px = bool(params.get("_coat_roughen_px"))
+    spec_px = params.get("_coat_specular_px")
+    signals = {}
+
+    def signal(socket):
+        """The authored (node, output) of a texture, once however often it is used."""
+        if socket not in signals:
+            signals[socket] = net.socket_texture(f"{socket}{suffix}", textures[socket], color=socket in COLOR_SOCKETS)
+        return signals[socket]
+
+    def val(socket, param=None, default=0.0):
+        """The texture's signal if the input has one, else its constant."""
+        if socket in textures:
+            return signal(socket)
+        return float(params.get(param or socket, default))
+
+    def set_or_connect(socket, result):
+        if _is_signal(result):
+            net.connect(principled, socket, *result)
+        else:
+            net.set(principled, socket, float(result))
+
+    memo = {}
+
+    def sheen_weight_value():
+        """The sheen weight that reaches Cycles: Standard Surface fades it with metalness (weight * (1 - metallic))."""
+        if "weight" not in memo:
+            weight = val("sheen_weight")
+            if not sheen_metal:
+                result = weight
+            elif "metallic" in textures:
+                if "sheen_weight" not in textures and weight <= 0.0:
+                    result = 0.0
+                else:
+                    inverse = net.math(f"SheenMetalInv{suffix}", "subtract", 1.0, signal("metallic"))
+                    result = net.math(f"SheenMetal{suffix}", "multiply", inverse, weight)
+            elif "sheen_weight" in textures and metal_const > 0.0:
+                result = net.math(f"SheenMetal{suffix}", "multiply", weight, 1.0 - metal_const)
+            elif "sheen_weight" in textures:
+                result = weight
+            else:
+                result = weight * (1.0 - metal_const)
+            memo["weight"] = result
+        return memo["weight"]
+
+    gain_px = 1.0
+    if params.get("_sheen_gain_px"):
+        if "sheen_tint" in textures:
+            top = net.max_channel(f"Sheen{suffix}", signal("sheen_tint"))
+        else:
+            top = max((float(c) for c in params.get("sheen_tint", WHITE)), default=0.0)
+        if _is_signal(top) or (top > 1e-6 and abs(top - 1.0) > 1e-4):
+            gain_px = net.sheen_base_gain(f"Sheen{suffix}", sheen_weight_value(), val("sheen_roughness"), top)
+    const_base = "base_color" not in textures and (bool(material.base_chain) or _is_signal(gain_px))
+
+    def base_pipeline(src, output):
+        """The base colour (or the subsurface colour) through the coat and sheen steps of the mapping."""
+        for step, op in enumerate(material.base_chain):
+            name = f"Base_{step}{suffix}"
+            if op[0] == "power":
+                src, output = net.color_power(name, src, output, float(op[1]))
+            elif op[0] == "power_px":
+                exponent = net.coat_power(name, val("coat_weight"), val("_coat_affect_color", "_coat_affect_color"))
+                src, output = net.color_power(name, src, output, exponent)
+            elif op[0] == "darken":
+                src, output = net.darken(name, src, output, op[1], op[2])
+            elif op[0] == "darken_px":
+                strength = net.coat_darkening_strength(name, val("coat_weight"),
+                                                       val("_coat_darkening", "_coat_darkening_d", 1.0),
+                                                       val("metallic"))
+                src, output = net.darken(name, src, output, params.get("coat_ior", 1.5), strength)
+            elif op[0] == "scalar":
+                src, output = net.scalar_operations(name, src, output, (op[1],), rgb=True)
+            else:
+                mix = net.node(name, "cycles:mix_color")
                 if op[0] == "multiply":
                     net.set(mix, "blend_type", "multiply")
                     net.set(mix, "fac", 1.0)
@@ -3567,34 +4770,94 @@ def _author_principled_closure(net: _Network, material: CyclesMaterial, *, tag: 
                     net.connect(mix, "a", src, output)
                     net.set(mix, "b", tuple(op[2]))
                 src, output = mix, "result"
+        if base_gain != 1.0 or _is_signal(gain_px):
+            gain = net.node(f"SheenBaseGain{suffix}", "cycles:mix_color")
+            net.set(gain, "blend_type", "multiply")
+            net.set(gain, "fac", 1.0)
+            net.connect(gain, "a", src, output)
+            if _is_signal(gain_px):
+                join = net.node(f"SheenBaseGainColor{suffix}", "cycles:combine_color")
+                for channel in "rgb":
+                    net.connect(join, channel, *gain_px)
+                net.connect(gain, "b", join, "color")
+            else:
+                net.set(gain, "b", (base_gain, base_gain, base_gain))
+            src, output = gain, "result"
+        return src, output
+
+    for name, value in params.items():
+        if name in textures or name.startswith("_") or (name == "coat_tint" and tint_angle is not None):
+            continue
+        if (name == "base_color" and const_base) or (name == "roughness" and rough_px) \
+                or (name == "specular_ior_level" and spec_px):
+            continue          # authored below, per pixel
+        if name == "base_color" and base_gain != 1.0:
+            value = tuple(float(c) * base_gain for c in value)
+        elif name == "sheen_weight" and sheen_metal:
+            if "metallic" in textures:
+                continue          # authored below as weight * (1 - metallic texture)
+            value = float(value) * (1.0 - metal_const)
+        net.set(principled, name, int(value) if name == "thin_wall" else value)
+    if tint_angle is not None and "coat_tint" not in textures:
+        net.connect(principled, "coat_tint", *net.coat_tint(
+            f"coat{suffix}", tuple(float(c) for c in params["coat_tint"]),
+            params.get("coat_ior", 1.5), tint_angle))
+    for socket in textures:
+        if socket.startswith("_"):
+            continue          # an input of a derived mapping, not a socket
+        src, output = signal(socket)
+        if socket == "coat_tint" and tint_angle is not None:
+            src, output = net.coat_tint(f"coat{suffix}", (src, output), params.get("coat_ior", 1.5), tint_angle)
+        if socket == "roughness" and rough_px:
+            src, output = _pixel_roughness(net, tag, val, (src, output))
+        if socket == "specular_ior_level" and spec_px:
+            src, output = _pixel_specular_level(net, tag, val, (src, output), spec_px)
+        if socket == "base_color":
+            src, output = base_pipeline(src, output)
         net.connect(principled, socket, src, output)
+    if const_base:
+        src, output = net.node(f"BaseConstant{suffix}", "cycles:combine_color"), "color"
+        for channel, value in zip("rgb", params["base_color"]):
+            net.set(src, channel, float(value))
+        net.connect(principled, "base_color", *base_pipeline(src, output))
+    if rough_px and "roughness" not in textures:
+        set_or_connect("roughness", _pixel_roughness(net, tag, val, float(params.get("roughness", 0.5))))
+    if spec_px and "specular_ior_level" not in textures:
+        set_or_connect("specular_ior_level",
+                       _pixel_specular_level(net, tag, val, float(params.get("specular_ior_level", 0.5)), spec_px))
+    if sheen_metal and ("metallic" in textures or ("sheen_weight" in textures and metal_const > 0.0)):
+        set_or_connect("sheen_weight", sheen_weight_value())
     if material.normal_map is not None:
-        src, output = net.image(f"normal{suffix}", material.normal_map)
-        if not (material.normal_map.signal and material.normal_map.signal.kind == "vector"):
-            normal = net.node(f"NormalMap{suffix}", "cycles:normal_map")
-            net.set(normal, "space", "tangent")
-            net.set(normal, "strength", float(material.normal_strength))
-            net.connect(normal, "color", src, output)
-            src, output = normal, "normal"
+        src, output = _author_normal(net, material.normal_map, material.normal_strength, "normal", "NormalMap", suffix)
         net.connect(principled, "normal", src, output)
     if material.coat_normal_map is not None:
-        src, output = net.image(f"coat_normal{suffix}", material.coat_normal_map)
-        if not (material.coat_normal_map.signal and material.coat_normal_map.signal.kind == "vector"):
-            normal = net.node(f"CoatNormalMap{suffix}", "cycles:normal_map")
-            net.set(normal, "space", "tangent")
-            net.set(normal, "strength", 1.0)
-            net.connect(normal, "color", src, output)
-            src, output = normal, "normal"
+        src, output = _author_normal(net, material.coat_normal_map, material.coat_normal_strength, "coat_normal",
+                                     "CoatNormalMap", suffix)
         net.connect(principled, "coat_normal", src, output)
     has_aniso = (
-        "anisotropic" in material.textures
-        or float(material.params.get("anisotropic", 0.0) or 0.0) > 1e-6
+        "anisotropic" in textures
+        or float(params.get("anisotropic", 0.0) or 0.0) > 1e-6
     )
-    if has_aniso and "tangent" not in material.textures:
+    if has_aniso and "tangent" not in textures:
         tangent = net.node(f"Tangent{suffix}", "cycles:tangent")
         net.set(tangent, "direction_type", "uv_map")
         net.connect(principled, "tangent", tangent, "tangent")
     return principled, "BSDF", "BSDF"
+
+
+def _pixel_roughness(net: _Network, tag: str, val, roughness):
+    """Standard Surface coat_affect_roughness per pixel: roughness (a float or a (node, output) pair) pushed towards 1
+    by coat * affect * coat_roughness^2 (coat_roughened). Returns a float or a (node, output) pair."""
+    weight = net.coat_roughen_weight(tag or "Rough", val("coat_weight"),
+                                     val("_coat_affect_roughness", "_coat_affect_roughness"), val("coat_roughness"))
+    return net.coat_roughened(tag or "Rough", roughness, weight)
+
+
+def _pixel_specular_level(net: _Network, tag: str, val, level, ratio):
+    """OpenPBR specular level under the coat per pixel: level (0.5 * specular weight) times coat_specular_scale of
+    the coat weight, ratio = F0rel / F0."""
+    return net.calc(f"SpecLevel_{tag}" if tag else "SpecLevel", "multiply", level,
+                    net.coat_specular_factor(tag or "Spec", val("coat_weight"), float(ratio)))
 
 
 def _author_slot_closure(net: _Network, slot_name: str, slot: RaySwitchSlot):

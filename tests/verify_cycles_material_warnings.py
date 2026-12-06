@@ -191,8 +191,8 @@ def verify(root):
          f"Cycles uses the default UV set with exported repeat and offset only, omitting UV settings (Rotating.rotateUV, Rotating.uvCoord <- UVs.{uv_attr} (uvChooser))")
     # A file on standardSurface.opacity is carried as a live alpha texture (mean of RGB), as Arnold reads it;
     # no warning (asserted below).
-    note("Standard", "Standard.normalCamera", "ObjectBump.outNormal", "bump2d",
-         "Cycles treats object-space bump2d normals as tangent-space normals")
+    # An object-space bump2d (bumpInterp 2) is a native Cycles object-space normal map (as MtoA exports it to kick):
+    # no warning, no "treats object-space normals as tangent-space" note (tests/verify_cycles_bump.py).
 
     material("lambert", "Legacy")
     wire("Empty.outColor", "Legacy.color")

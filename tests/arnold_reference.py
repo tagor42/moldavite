@@ -48,11 +48,17 @@ def keep_rendering_space_requested() -> bool:
 LICENCE_RETRY_PAUSE_SEC = 5.0
 
 
+# Autodesk's analytics client (ADPClientService) queues every kick session; a day of suites and sweeps
+# (~94,000 event files, 3.2 GB) grew it to 65 GB of memory at 100 % CPU (6 Dec 2026). kick honours
+# ARNOLD_ADP_DISABLE (fewer files per run, measured); the caller's own value wins.
+ADP_ENV = {"ARNOLD_ADP_DISABLE": "1"}
+
+
 def _kick(cmd, log_path: Path, cwd: Path, *, env: dict | None = None) -> tuple[int, str | None]:
     """kick's exit status and the first watermark / licence failure line of its log (or None)."""
-    extra = {"env": env} if env is not None else {}
+    env = {**ADP_ENV, **(os.environ if env is None else env)}
     with log_path.open("w") as log:
-        result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=cwd, **extra)
+        result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=cwd, env=env)
     unlicensed = next((line.strip() for line in log_path.read_text(errors="replace").splitlines()
                        if _UNLICENSED.search(line)), None)
     return result.returncode, unlicensed

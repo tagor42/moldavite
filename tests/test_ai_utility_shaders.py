@@ -744,8 +744,10 @@ class AiTwoSidedTests(unittest.TestCase):
             attrs={
                 "Front.base": 1.0, "Front.baseColor": (0.8, 0.1, 0.1),
                 "Front.transmission": 0.0, "Front.subsurface": 0.0,
+                "Front.coat": 0.0, "Front.coatAffectColor": 0.0, "Front.coatAffectRoughness": 0.0, "Front.sheen": 0.0,
                 "Back.base": 1.0, "Back.baseColor": (0.1, 0.2, 0.9),
                 "Back.transmission": 0.0, "Back.subsurface": 0.0,
+                "Back.coat": 0.0, "Back.coatAffectColor": 0.0, "Back.coatAffectRoughness": 0.0, "Back.sheen": 0.0,
             },
             wires={"TS.front": "Front.outColor", "TS.back": "Back.outColor"},
         )
@@ -932,7 +934,7 @@ class AiRoundCornersTests(unittest.TestCase):
     def test_round_corners_bevel_wired_into_standard_surface(self):
         cmds = _EnumGraph(
             nodes={"RC": "aiRoundCorners", "Mat": "aiStandardSurface"},
-            attrs={"RC.samples": 8, "RC.radius": 0.05, "RC.traceSet": "edges"},
+            attrs={"RC.samples": 8, "RC.radius": 0.05, "RC.traceSet": "edges", "Mat.transmission": 0.0},
             wires={"Mat.normalCamera": "RC.outValue"},
         )
         mat = cycles_materials.read_material(cmds, "Mat", translator=graph.Translator(cmds, _stub_resolver()))
@@ -1017,10 +1019,10 @@ class AiLayerShaderTests(unittest.TestCase):
                 "LS": "aiLayerShader",
             },
             attrs={
-                "S1.base": 1.0, "S1.baseColor": (1.0, 0.0, 0.0),
-                "S2.base": 1.0, "S2.baseColor": (0.0, 1.0, 0.0),
-                "S3.base": 1.0, "S3.baseColor": (0.0, 0.0, 1.0),
-                "S4.base": 1.0, "S4.baseColor": (1.0, 1.0, 0.0),
+                "S1.base": 1.0, "S1.baseColor": (1.0, 0.0, 0.0), "S1.transmission": 0.0,
+                "S2.base": 1.0, "S2.baseColor": (0.0, 1.0, 0.0), "S2.transmission": 0.0,
+                "S3.base": 1.0, "S3.baseColor": (0.0, 0.0, 1.0), "S3.transmission": 0.0,
+                "S4.base": 1.0, "S4.baseColor": (1.0, 1.0, 0.0), "S4.transmission": 0.0,
                 "LS.enable1": True, "LS.mix1": 1.0,
                 "LS.enable2": False, "LS.mix2": 0.5,  # disabled!
                 "LS.enable3": True, "LS.mix3": 0.4,

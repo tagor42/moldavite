@@ -914,7 +914,14 @@ def _bake_procedural_plug(src_plug: str, tag: str, res: int | None = None) -> st
 
 
 def _height_to_normal(height_path: str, strength: float = 2.0) -> str | None:
-    """Convert an image's height samples to a tangent-space normal PNG using Sobel."""
+    """Convert an image's height samples to a tangent-space normal PNG using Sobel.
+
+    A last resort. Height bumps are translated natively (cycles_graph_procedural._height_bump: a Cycles bump node in
+    object space with distance = bumpDepth, matching kick), so this runs only when that translation declines the
+    network (an upstream node the graph translator cannot express) and the plug can still be read as an image.
+    The 8-bit gray Sobel at a fixed strength knows neither bumpDepth nor the object scale, which a normal map
+    cannot carry (bump depth is a length): the contrast is right only for the depth and scale it was tuned on, and the
+    material says so (the "Sobel" warning in cycles_materials._normal_warnings)."""
     try:
         import numpy as np
 
@@ -1116,9 +1123,10 @@ def _get_float_attr(shader: str, attr: str, default: float = 0.0) -> float:
     return default
 
 
-def _find_connected_normal_info(shader: str, *, diagnostics=None, translator=None) -> dict | None:
-    """Resolve a file or baked normalCamera input, converting height maps as needed."""
-    plug = f"{shader}.normalCamera"
+def _find_connected_normal_info(shader: str, *, diagnostics=None, translator=None,
+                                attr: str = "normalCamera") -> dict | None:
+    """Resolve a file or baked normal input (normalCamera, or a coat normal), converting height maps as needed."""
+    plug = f"{shader}.{attr}"
     if not cmds.objExists(plug):
         return None
     src_nodes = _connected_nodes(plug, translator)
