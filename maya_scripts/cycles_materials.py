@@ -263,6 +263,14 @@ def _tint_blends(get, pairs) -> list:
 #    subsurface is 5 % darker than Cycles' at white, so it has its own curve.
 #  * Arnold's diffusion type (0) is matched by Cycles' burley, which scales its radius by 1/(4 pi):
 #    factor 16 and its own colour curve.
+#  * Anisotropy (the Henyey-Greenstein g of the walk): Cycles keeps the mean free path, so the transport
+#    length grows as 1 / (1 - g) and a translucent object darkens about twice as fast with g as in Arnold.
+#    Measured 8 Dec 2026 against kick (g -0.6 to 0.8; grey and skin colours, mean free path 2-50 % of
+#    the sphere radius; the response is the ratio at g over the ratio at g = 0): g x 0.7 brings
+#    translucent spheres from up to 42 % off Arnold's response to within 7 % and keeps character scale
+#    within 1.4 % on average (1.2 % unscaled). Cost: a skin colour at g 0.8 is 4-6 % darker than Arnold,
+#    where the unscaled g matched. Keeping g and shrinking the radius by (1 - g) / (1 - 0.6 g) instead
+#    did about as well (mean 1.3 %, worst 10 %, same skin cost) but needs a node for a textured scale.
 # Arnold standard_surface and OpenPBR both mix diffuse and subsurface by the subsurface weight with
 # separate colours, which a Principled BSDF cannot do (one base colour feeds both). The material is
 # authored as two Principled BSDFs mixed by the weight (see _subsurface_lobes).
@@ -280,6 +288,12 @@ SSS_TYPES = {
     2: ("random_walk", 1.0, SSS_RW_CURVE),         # randomwalk_v2
 }
 OPENPBR_SSS = ("random_walk", 1.0, SSS_OPENPBR_CURVE)   # openPBRSurface has no type: Arnold uses randomwalk v3
+SSS_ANISOTROPY_SCALE = 0.7   # Arnold's subsurface (scatter) anisotropy -> Cycles' random-walk anisotropy
+
+
+def sss_anisotropy(value) -> float:
+    """Cycles subsurface_anisotropy for Arnold's subsurface anisotropy (clamped to [-1, 1], then scaled)."""
+    return SSS_ANISOTROPY_SCALE * max(-1.0, min(1.0, float(value)))
 
 
 def sss_albedo(color, curve=SSS_RW_CURVE):
@@ -696,7 +710,7 @@ def openpbr_to_principled(get, *, standard_coat: bool = False, textured=frozense
     out["subsurface_method"] = method
     out["subsurface_scale"] = float(get("subsurfaceRadius")) * factor
     out["subsurface_radius"] = tuple(get("subsurfaceRadiusScale"))
-    out["subsurface_anisotropy"] = max(-1.0, min(1.0, float(_optional(get, "subsurfaceScatterAnisotropy", 0.0))))
+    out["subsurface_anisotropy"] = sss_anisotropy(_optional(get, "subsurfaceScatterAnisotropy", 0.0))
     if out["subsurface_weight"] > 0.0:
         out["_subsurface_color"] = coat_subsurface_color(out, _optional(get, "subsurfaceColor", (1.0, 1.0, 1.0)))
         out["_subsurface_curve"] = curve
@@ -781,7 +795,7 @@ def standard_to_principled(get, *, textured=frozenset()) -> dict:
     method, factor, curve = subsurface_method(_optional(get, "subsurfaceType", 1))
     out["subsurface_method"] = method
     out["subsurface_scale"] *= factor
-    out["subsurface_anisotropy"] = max(-1.0, min(1.0, float(_optional(get, "subsurfaceAnisotropy", 0.0))))
+    out["subsurface_anisotropy"] = sss_anisotropy(_optional(get, "subsurfaceAnisotropy", 0.0))
     if out["subsurface_weight"] > 0.0:
         out["_subsurface_color"] = coat_subsurface_color(out, _optional(get, "subsurfaceColor", (1.0, 1.0, 1.0)))
         out["_subsurface_curve"] = curve

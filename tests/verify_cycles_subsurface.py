@@ -5,11 +5,13 @@ in Cycles (Metal, one serve session) and compares the lit-sphere luminance with 
 render: mean ratio, per-channel ratios and block-wise error. The cases are at character scale (mean free
 path 0.2-0.6 mm on the 1 cm sphere) and cover the Arnold subsurface types, a skin colour with per-channel
 radii, separate diffuse and subsurface colours (subsurface weight 0.5), anisotropy and OpenPBR. Spheres
-as translucent as their own size are a known difference (known Arnold differences).
+as translucent as their own size are a known difference (known Arnold differences); there only
+the response to anisotropy is checked (RESPONSES).
 
 Refresh the reference with SILICA_ARNOLD_REFRESH=1 mayapy tests/verify_cycles_subsurface.py.
 The normal run reads that reference without invoking kick.
-Constants: SSS_TYPES, OPENPBR_SSS and the SSS_*_CURVE colour curves in cycles_materials.py.
+Constants: SSS_TYPES, OPENPBR_SSS, SSS_ANISOTROPY_SCALE and the SSS_*_CURVE colour curves in
+cycles_materials.py.
 """
 
 from __future__ import annotations
@@ -42,6 +44,8 @@ CHANNEL_BAND = (0.92, 1.08)
 # Character scale: mean free path 0.2-0.6 mm (red) on the 1 cm sweep sphere, where light does not cross
 # the object. The grazing distant_70 light shows the red bleed past the shadow terminator.
 SKIN, SKIN_RADIUS = [0.9, 0.55, 0.45], [1.0, 0.35, 0.2]
+TRANSLUCENT = {"subsurface": 1.0, "subsurfaceScale": 0.5, "subsurfaceColor": [0.8, 0.8, 0.8],
+               "subsurfaceRadius": [1.0, 1.0, 1.0]}
 CASES = {
     "randomwalk_skin": ("aiStandardSurface", "distant_70",
                         {"subsurface": 1.0, "subsurfaceScale": 0.06, "subsurfaceColor": SKIN,
@@ -64,7 +68,16 @@ CASES = {
     "openpbr_skin": ("openPBRSurface", "distant_70",
                      {"subsurfaceWeight": 1.0, "subsurfaceRadius": 0.06, "subsurfaceColor": SKIN,
                       "subsurfaceRadiusScale": SKIN_RADIUS}),
+    # Translucent: mean free path half the sphere radius. Cycles is darker than Arnold here at any
+    # anisotropy (a known difference), so these two are checked as a response: the lit-mean ratio at
+    # g = 0.5 over the ratio at g = 0. Cycles' walk reacts to g about twice as strongly as Arnold's
+    # (0.84 with g copied across); cycles_materials scales g by SSS_ANISOTROPY_SCALE.
+    "translucent_isotropic": ("aiStandardSurface", "distant_30", TRANSLUCENT),
+    "translucent_anisotropy": ("aiStandardSurface", "distant_30", {**TRANSLUCENT, "subsurfaceAnisotropy": 0.5}),
 }
+# case -> the case its ratio is divided by; both are left out of the absolute bands.
+RESPONSES = {"translucent_anisotropy": "translucent_isotropic"}
+RESPONSE_BAND = (0.95, 1.05)
 
 
 def blocks(rgb):
@@ -149,13 +162,26 @@ def verify(cmds, root, args):
     else:
         reference = arnold_reference.load(REFERENCE, required_cases=CASES)
     failures = []
+    relative = set(RESPONSES) | set(RESPONSES.values())
+    ratios = {}
     for name in CASES:
         ratio, channels, error = compare(measured[name], np.asarray(reference[name]), inside)
+        ratios[name] = ratio
+        rgb = " ".join(f"{value:.3f}" for value in channels)
+        if name in relative:
+            print(f"     {name}: Cycles/Arnold lit mean {ratio:.3f} (RGB {rgb}), block error {error:.3f}")
+            continue
         ok = (RATIO_BAND[0] <= ratio <= RATIO_BAND[1] and error <= MAX_BLOCK_ERROR
               and all(CHANNEL_BAND[0] <= value <= CHANNEL_BAND[1] for value in channels))
-        rgb = " ".join(f"{value:.3f}" for value in channels)
         print(f"{'PASS' if ok else 'FAIL'} {name}: Cycles/Arnold lit mean {ratio:.3f} (RGB {rgb}), "
               f"block error {error:.3f}")
+        if not ok:
+            failures.append(name)
+    for name, base in RESPONSES.items():
+        response = ratios[name] / ratios[base]
+        ok = RESPONSE_BAND[0] <= response <= RESPONSE_BAND[1]
+        print(f"{'PASS' if ok else 'FAIL'} {name}: response to anisotropy {response:.3f} of Arnold's "
+              f"(ratio {ratios[name]:.3f} over {ratios[base]:.3f})")
         if not ok:
             failures.append(name)
     assert not failures, f"subsurface differs from Arnold: {failures}"

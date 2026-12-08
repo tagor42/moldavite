@@ -79,9 +79,9 @@ class MappingTests(unittest.TestCase):
         p = self.params("aiStandardSurface", subsurface=1.0, subsurfaceType=1, subsurfaceScale=1.0,
                         subsurfaceRadius=(1.0, 0.2, 0.1), subsurfaceAnisotropy=-0.6)
         self.assertEqual(p["subsurface_radius"], (1.0, 0.2, 0.1))
-        self.assertAlmostEqual(p["subsurface_anisotropy"], -0.6)
+        self.assertAlmostEqual(p["subsurface_anisotropy"], -0.6 * cm.SSS_ANISOTROPY_SCALE)
         p = self.params("aiStandardSurface", subsurface=1.0, subsurfaceType=1, subsurfaceAnisotropy=3.0)
-        self.assertEqual(p["subsurface_anisotropy"], 1.0)
+        self.assertAlmostEqual(p["subsurface_anisotropy"], cm.SSS_ANISOTROPY_SCALE)   # clamped to 1, then scaled
 
     def test_openpbr_radius_and_anisotropy(self):
         p = self.params("openPBRSurface", subsurfaceWeight=1.0, subsurfaceRadius=2.0,
@@ -90,7 +90,16 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(p["subsurface_method"], method)
         self.assertAlmostEqual(p["subsurface_scale"], 2.0 * factor)
         self.assertEqual(p["subsurface_radius"], (1.0, 0.5, 0.25))
-        self.assertAlmostEqual(p["subsurface_anisotropy"], 0.5)
+        self.assertAlmostEqual(p["subsurface_anisotropy"], 0.5 * cm.SSS_ANISOTROPY_SCALE)
+
+    def test_anisotropy_is_scaled_for_cycles_random_walk(self):
+        # Cycles keeps the mean free path, so its walk reacts to g about twice as strongly as Arnold's.
+        self.assertAlmostEqual(cm.SSS_ANISOTROPY_SCALE, 0.7)
+        self.assertAlmostEqual(cm.sss_anisotropy(0.0), 0.0)
+        self.assertAlmostEqual(cm.sss_anisotropy(0.8), 0.56)
+        self.assertAlmostEqual(cm.sss_anisotropy(-2.0), -0.7)
+        p = self.params("standardSurface", subsurface=1.0, subsurfaceAnisotropy=0.5)
+        self.assertAlmostEqual(p["subsurface_anisotropy"], 0.35)
 
     def test_subsurface_colour_stays_out_of_base_colour(self):
         for kind, weight in (("aiStandardSurface", "subsurface"), ("standardSurface", "subsurface"),
