@@ -145,6 +145,41 @@ class CoatDarkeningTests(unittest.TestCase):
         self.assertEqual(off["_subsurface_color"], skin)
 
 
+class StandardSpecularWeightTests(unittest.TestCase):
+    """Standard Surface's specular weighs the whole dielectric lobe (kick: black sphere, specular 0.5 was 1.14x under a
+    dome with the F0-only level); Moldavite's kernel reads a negative specular_ior_level as that weight."""
+
+    def test_weight_is_a_negative_level_except_zero_and_one(self):
+        self.assertEqual(cm.standard_specular_level(1.0), 0.5)
+        self.assertEqual(cm.standard_specular_level(0.0), 0.0)
+        self.assertEqual(cm.standard_specular_level(-0.3), 0.0)
+        self.assertEqual(cm.standard_specular_level(0.5), -0.5)
+        self.assertEqual(cm.standard_specular_level(1.5), -1.5)
+
+    def test_f0_scale_reads_both_conventions(self):
+        self.assertEqual(cm.specular_f0_scale(0.5), 1.0)
+        self.assertEqual(cm.specular_f0_scale(0.25), 0.5)
+        self.assertEqual(cm.specular_f0_scale(-0.6), 0.6)
+        self.assertEqual(cm.specular_f0_scale(0.0), 0.0)
+
+    def test_standard_surfaces_use_the_lobe_weight_openpbr_keeps_the_level(self):
+        for kind in STANDARD_KINDS:
+            with self.subTest(kind=kind):
+                self.assertEqual(map_values(kind, coat=0.0, specular=0.5)["specular_ior_level"], -0.5)
+                self.assertEqual(map_values(kind, coat=0.0, specular=1.0)["specular_ior_level"], 0.5)
+        # OpenPBR's specular_weight scales F0 (the Cycles level); the legacy shaders render as standard_surface.
+        p = map_values("openPBRSurface", coatWeight=0.0, specularWeight=0.5, specularIOR=1.5)
+        self.assertAlmostEqual(p["specular_ior_level"], 0.25)
+        legacy = cm.openpbr_to_principled(cm._plain_get(_openpbr_graph(specularWeight=0.5), "S"), standard_coat=True)
+        self.assertEqual(legacy["specular_ior_level"], -0.5)
+
+
+def _openpbr_graph(**attrs):
+    graph = Graph()
+    graph.add("S", "openPBRSurface", **quiet("openPBRSurface", coatWeight=0.0, **attrs))
+    return graph
+
+
 class SpecularUnderCoatTests(unittest.TestCase):
     def test_openpbr_specular_ior_is_relative_to_the_coat(self):
         f0 = lambda n: ((n - 1) / (n + 1)) ** 2

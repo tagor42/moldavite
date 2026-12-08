@@ -7686,7 +7686,7 @@ index 82f2de8..6dce86c 100644
      if (precision == 0) {
        metadata.type = IMAGE_DATA_TYPE_NANOVDB_FPN;
 diff --git a/src/kernel/svm/closure.h b/src/kernel/svm/closure.h
-index 81d7283..bf3776f 100644
+index 81d7283..fab3722 100644
 --- a/src/kernel/svm/closure.h
 +++ b/src/kernel/svm/closure.h
 @@ -119,10 +119,20 @@ principled_bsdf_emission(KernelGlobals kg,
@@ -7712,7 +7712,33 @@ index 81d7283..bf3776f 100644
  
      const Spectrum closure_weight = sheen_weight * rgb_to_spectrum(sheen_tint) * weight;
      const Spectrum albedo = bsdf_sheen_setup(kg, sd, closure_weight, sheen_N, sheen_roughness);
-@@ -445,13 +455,28 @@ ccl_device
+@@ -360,7 +370,15 @@ ccl_device
+       }
+ 
+       /* Apply IOR adjustment */
+-      const float specular_ior_level = max(stack_load(stack, data.specular_ior_level), 0.0f);
++      /* Silica convention: a negative specular_ior_level is Arnold Standard Surface's specular weight
++       * -raw. It scales the whole dielectric specular lobe, and so its layering over the base, at the
++       * material's IOR; the level scales F0 only, and the reflection still rises to white at grazing
++       * angles. Zero or positive values keep the level unchanged. */
++      const float raw_specular_ior_level = stack_load(stack, data.specular_ior_level);
++      const float specular_lobe_weight = (raw_specular_ior_level < 0.0f) ? -raw_specular_ior_level :
++                                                                            1.0f;
++      const float specular_ior_level = (raw_specular_ior_level < 0.0f) ? 0.5f :
++                                                                         raw_specular_ior_level;
+       float eta = ior;
+       float f0 = F0_from_ior(eta);
+       if (specular_ior_level != 0.5f) {
+@@ -374,7 +392,7 @@ ccl_device
+       /* Specular component */
+       if (reflective_caustics && (eta != 1.0f || thinfilm_thickness > 0.1f)) {
+         ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+-            sd, sizeof(MicrofacetBsdf), weight);
++            sd, sizeof(MicrofacetBsdf), weight * specular_lobe_weight);
+         ccl_private FresnelGeneralizedSchlick *fresnel =
+             (bsdf != nullptr) ? (ccl_private FresnelGeneralizedSchlick *)closure_alloc_extra(
+                                     sd, sizeof(FresnelGeneralizedSchlick)) :
+@@ -445,13 +463,28 @@ ccl_device
        const float subsurface_weight = 0.0f;
  #endif
  
@@ -7745,7 +7771,7 @@ index 81d7283..bf3776f 100644
        }
  
        break;
-@@ -1337,7 +1362,10 @@ ccl_device_noinline void svm_node_principled_volume(
+@@ -1337,7 +1370,10 @@ ccl_device_noinline void svm_node_principled_volume(
      /* Add flame temperature from attribute if available. */
      const AttributeDescriptor attr_temperature = find_attribute(kg, sd, node.attr_temperature);
      if (is_attribute_found(attr_temperature)) {

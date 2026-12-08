@@ -296,6 +296,33 @@ def sss_anisotropy(value) -> float:
     return SSS_ANISOTROPY_SCALE * max(-1.0, min(1.0, float(value)))
 
 
+# ---------------------------------------------------------------------------
+# Standard Surface specular weight
+# ---------------------------------------------------------------------------
+# Arnold's standard_surface `specular` weighs the whole dielectric specular lobe, and so its layering over the
+# base (MaterialX standard_surface: dielectric_bsdf(weight = specular) layered over the base). Cycles' Principled
+# specular_ior_level scales F0 only: the reflection still rises to white at grazing angles. Measured on a black
+# sphere (roughness 0.35 / 0.1) with level 0.5 * weight, Moldavite / kick: weight 1 -> 1.00, 0.5 -> 1.04 (distant
+# lights) / 1.14 (dome) with p95 40 %, 0.25 -> 1.09 / 1.29 with p95 90 %; the hair cards of a character
+# (specular 0.5, seen mostly at grazing angles) had 1.5x Arnold's specular. Moldavite's kernel reads a negative
+# level as this weight (kernel/svm/closure.h: the lobe is allocated at weight * -level, the IOR stays, so a
+# subsurface lobe keeps the material IOR too). Weights 0 and 1 keep the plain levels (0 and 0.5).
+def standard_specular_level(weight) -> float:
+    """Cycles specular_ior_level for Standard Surface's specular weight (Moldavite's negative-level convention)."""
+    weight = max(0.0, float(weight))
+    if weight <= 0.0:
+        return 0.0
+    if abs(weight - 1.0) <= 1e-9:
+        return 0.5
+    return -weight
+
+
+def specular_f0_scale(level) -> float:
+    """The factor a specular_ior_level applies to the dielectric F0 (Cycles' 2 * level; Moldavite's weight)."""
+    level = float(level)
+    return -level if level < 0.0 else 2.0 * level
+
+
 def sss_albedo(color, curve=SSS_RW_CURVE):
     """Colour fed to Cycles' subsurface lobe so that its albedo matches Arnold's subsurface_color."""
     a, b, d = curve
@@ -691,7 +718,7 @@ def openpbr_to_principled(get, *, standard_coat: bool = False, textured=frozense
     finish_transmission(out, get, "transmissionColor")
     specular_weight = float(get("specularWeight"))
     if standard_coat:
-        out["specular_ior_level"] = 0.5 * specular_weight
+        out["specular_ior_level"] = standard_specular_level(specular_weight)   # MtoA: standard_surface
     elif "coat_weight" in textured:
         # 0.5 * specularWeight * (1 - w^0.8 + w^0.8 * F0rel / F0) per pixel; F0rel / F0 is coat_specular_scale at
         # weight 1 (_Network.coat_specular_factor). A textured specularWeight is a texture of 0.5 * its value.
@@ -799,7 +826,7 @@ def standard_to_principled(get, *, textured=frozenset()) -> dict:
     if out["subsurface_weight"] > 0.0:
         out["_subsurface_color"] = coat_subsurface_color(out, _optional(get, "subsurfaceColor", (1.0, 1.0, 1.0)))
         out["_subsurface_curve"] = curve
-    out["specular_ior_level"] = 0.5 * float(get("specular"))
+    out["specular_ior_level"] = standard_specular_level(get("specular"))
     out["thin_film_thickness"] = float(get("thinFilmThickness"))
     opacity = tuple(get("opacity"))
     out["alpha"] = sum(opacity) / 3.0
@@ -4614,13 +4641,14 @@ def _author_subsurface_lobe(net: _Network, sss: CyclesMaterial, *, tag: str = ""
     (kernel/svm/closure.h). A Glossy BSDF of colour f0 (multi-GGX, same roughness) on the bumped normal adds the rest:
     f0 + s (1 - f0) ~ F at every angle, with the bump on the normal-incidence part (where highlights show pores). The
     darkening of that part, f0 times the Glossy's albedo (~1 for multi-GGX), is the constant base gain 1 - f0. The
-    random walk keeps its entry IOR (a Principled with no specular level would set it to 1.01). Opacity applies once
-    to the sum, emission is the Principled's only."""
+    random walk keeps its entry IOR (a Principled with no specular level would set it to 1.01). A Standard Surface
+    specular weight w (a negative level, see standard_specular_level) scales both parts: w s and w f0. Opacity
+    applies once to the sum, emission is the Principled's only."""
     if not _subsurface_ignores_normal(sss):
         return _author_one_principled(net, sss, tag=tag)
     suffix = f"_{tag}" if tag else ""
     ior = float(sss.params.get("ior", 1.5))
-    f0 = ((ior - 1.0) / (ior + 1.0)) ** 2 * 2.0 * float(sss.params.get("specular_ior_level", 0.5))
+    f0 = ((ior - 1.0) / (ior + 1.0)) ** 2 * specular_f0_scale(sss.params.get("specular_ior_level", 0.5))
     gain = max(0.0, 1.0 - f0)
     flat_params = {**sss.params, "specular_tint": (0.0, 0.0, 0.0), "alpha": 1.0}
     flat_chain = list(sss.base_chain)

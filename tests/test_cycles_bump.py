@@ -191,7 +191,9 @@ class BumpGraphTests(unittest.TestCase):
         self.assertEqual(tuple(flat.GetInput("specular_tint").Get()), (0., 0., 0.))
         self.assertAlmostEqual(flat.GetInput("specular_ior_level").Get(), self.read("Skin").params["specular_ior_level"], places=6)
         params = self.read("Skin").params
-        f0 = ((params["ior"] - 1) / (params["ior"] + 1)) ** 2 * 2 * params["specular_ior_level"]
+        # specular 0.6 is a lobe weight (negative level): the Glossy takes 0.6 f0 and the base loses 0.6 f0
+        self.assertAlmostEqual(params["specular_ior_level"], -.6, places=6)
+        f0 = ((params["ior"] - 1) / (params["ior"] + 1)) ** 2 * .6
         self.assertTrue(all(abs(c - f0) < 1e-6 for c in gloss.GetInput("color").Get()))
         self.assertEqual(gloss.GetInput("distribution").Get(), "multi_ggx")
         self.assertAlmostEqual(gloss.GetInput("roughness").Get(), self.read("Skin").params["roughness"], places=6)
